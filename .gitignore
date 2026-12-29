@@ -1,0 +1,10 @@
+build/
+tests/build/
+*.user
+*.user.*
+*.pro.user
+*.obj
+*.o
+*.exe
+Makefile
+.DS_Store

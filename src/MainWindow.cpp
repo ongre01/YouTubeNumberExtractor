@@ -1,0 +1,671 @@
+#include "MainWindow.h"
+
+#include "AppSettings.h"
+
+#include "VideoUrlParser.h"
+
+#include <QApplication>
+#include <QClipboard>
+#include <QCryptographicHash>
+#include <QCloseEvent>
+#include <QCoreApplication>
+#include <QDesktopServices>
+#include <QFileDialog>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QStringList>
+#include <QAbstractItemView>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSet>
+#include <QSettings>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QTableWidget>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QWidget>
+
+namespace
+{
+QString candidateLabel(const NumberCandidate &candidate)
+{
+    return QStringLiteral("%1 | %2%3 | %4")
+        .arg(candidate.code,
+             candidate.isChannelOwner ? QStringLiteral("영상 업로더") : QStringLiteral("일반 댓글"),
+             candidate.isStandalone ? QStringLiteral(" · 단독 행") : QString(),
+             candidate.author);
+}
+
+QString escapeCsv(QString value)
+{
+    // Neutralize spreadsheet formula injection in downloaded CSV files.
+    if (!value.isEmpty() && QStringLiteral("=+-@\t\r").contains(value.at(0)))
+        value.prepend('\'');
+    value.replace('"', "\"\"");
+    return QStringLiteral("\"") + value + QStringLiteral("\"");
+}
+
+QString sampleUrls()
+{
+    return QStringList{
+        "https://www.youtube.com/watch?v=xXRHJXM92iQ",
+        "https://www.youtube.com/watch?v=HPglbz8Yrc8",
+        "https://www.youtube.com/watch?v=0SAbY7mhrEk",
+        "https://www.youtube.com/watch?v=69LxKF9k8EU",
+        "https://www.youtube.com/watch?v=OPzP5zcmNR4",
+        "https://www.youtube.com/watch?v=7XlCdh_HPvk",
+        "https://www.youtube.com/watch?v=Z63ET0CJxnw",
+        "https://www.youtube.com/watch?v=uxWn14Z2PC4"
+    }.join('\n');
+}
+}
+
+MainWindow::MainWindow(QWidget *parent)
+    : QMainWindow(parent)
+    , m_api(this)
+{
+    buildUi();
+    connect(&m_api, &YouTubeApiClient::progress, this, [this](const QString &description)
+    {
+        m_progressText->setText(description);
+    });
+    connect(&m_api, &YouTubeApiClient::videoFinished, this, &MainWindow::onVideoFinished);
+    connect(&m_api, &YouTubeApiClient::apiKeyTestFinished, this,
+            [this](bool success, const QString &message)
+    {
+        m_apiKeyEdit->setReadOnly(false);
+        m_testKeyButton->setEnabled(true);
+        m_startButton->setEnabled(true);
+        const QString summary = (success ? QStringLiteral("API 키 테스트 성공: ")
+                                         : QStringLiteral("API 키 테스트 실패: ")) + message;
+        m_progressText->setText(summary);
+        if (success)
+            QMessageBox::information(this, QStringLiteral("API 키 테스트 성공"), summary);
+        else
+            QMessageBox::warning(this, QStringLiteral("API 키 테스트 실패"), summary);
+    });
+    connect(&m_api, &YouTubeApiClient::cancelled, this, [this]()
+    {
+        m_startButton->setEnabled(true);
+        m_progressText->setText(QStringLiteral("조회가 중단되었습니다."));
+    });
+    loadSettings();
+}
+
+void MainWindow::loadSettings()
+{
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QCoreApplication::organizationName(),
+                       QCoreApplication::applicationName());
+    const bool hasSavedUrls = settings.contains(QStringLiteral("input/youtubeUrls"));
+    QString warning;
+    const AppSettingsData data = AppSettings::load(settings, &warning);
+    m_apiKeyEdit->setToolTip(QStringLiteral("설정 파일: %1\nWindows에서는 API 키를 DPAPI로 암호화해 저장합니다.")
+                                 .arg(settings.fileName()));
+    m_urlEdit->setPlainText(hasSavedUrls ? data.youtubeUrls : sampleUrls());
+    m_apiKeyEdit->setText(data.apiKey);
+    m_pagesSpin->setValue(data.commentPages);
+    if (!warning.isEmpty())
+        statusBar()->showMessage(warning, 15000);
+}
+
+void MainWindow::saveSettings()
+{
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       QCoreApplication::organizationName(),
+                       QCoreApplication::applicationName());
+    AppSettingsData data;
+    data.youtubeUrls = m_urlEdit->toPlainText();
+    data.apiKey = m_apiKeyEdit->text();
+    data.commentPages = m_pagesSpin->value();
+    QString error;
+    if (!AppSettings::save(settings, data, &error))
+        QMessageBox::warning(this, QStringLiteral("설정 저장 안내"), error);
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    saveSettings();
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::buildUi()
+{
+    setWindowTitle(QStringLiteral("YouTube 품번 추출기 - 후보 조회 / 고정 댓글 수동 확인"));
+    resize(1150, 780);
+    setMinimumSize(850, 600);
+
+    auto *central = new QWidget(this);
+    setCentralWidget(central);
+    auto *layout = new QVBoxLayout(central);
+    layout->setSpacing(10);
+
+    auto *inputGroup = new QGroupBox(QStringLiteral("1. YouTube URL (한 줄에 하나씩)"));
+    auto *inputLayout = new QVBoxLayout(inputGroup);
+    m_urlEdit = new QPlainTextEdit();
+    m_urlEdit->setPlaceholderText(QStringLiteral("https://www.youtube.com/watch?v=..."));
+    m_urlEdit->setMinimumHeight(110);
+    m_urlEdit->setMaximumHeight(155);
+    inputLayout->addWidget(m_urlEdit);
+    layout->addWidget(inputGroup);
+
+    auto *config = new QHBoxLayout();
+    config->addWidget(new QLabel(QStringLiteral("YouTube API Key:")));
+    m_apiKeyEdit = new QLineEdit();
+    m_apiKeyEdit->setEchoMode(QLineEdit::Password);
+    m_apiKeyEdit->setPlaceholderText(QStringLiteral("Google Cloud API 키 (Windows에서 암호화하여 저장)"));
+    config->addWidget(m_apiKeyEdit, 1);
+    m_testKeyButton = new QPushButton(QStringLiteral("API 키 테스트"));
+    m_testKeyButton->setToolTip(QStringLiteral("품번 조회와 동일한 방식으로 videos.list API 호출"));
+    config->addWidget(m_testKeyButton);
+    config->addWidget(new QLabel(QStringLiteral("댓글 페이지/영상:")));
+    m_pagesSpin = new QSpinBox();
+    m_pagesSpin->setRange(1, 20);
+    m_pagesSpin->setValue(3);
+    m_pagesSpin->setToolTip(QStringLiteral("1페이지=최대 100개 댓글. 최대 20페이지까지 조회합니다."));
+    config->addWidget(m_pagesSpin);
+    layout->addLayout(config);
+    m_keyDiagnostics = new QLabel();
+    m_keyDiagnostics->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_keyDiagnostics->setToolTip(QStringLiteral(
+        "SHA-256 지문은 비교용 앞 12자리만 표시합니다. Windows에서는 API 키를 DPAPI로 암호화하여 저장합니다."));
+    layout->addWidget(m_keyDiagnostics);
+    connect(m_apiKeyEdit, &QLineEdit::textChanged, this, &MainWindow::updateKeyDiagnostics);
+    updateKeyDiagnostics();
+
+    auto *actionLayout = new QHBoxLayout();
+    m_startButton = new QPushButton(QStringLiteral("품번 후보 조회"));
+    m_startButton->setDefault(true);
+    m_cancelButton = new QPushButton(QStringLiteral("중단"));
+    m_cancelButton->setEnabled(false);
+    auto *videoButton = new QPushButton(QStringLiteral("선택 영상 열기"));
+    auto *commentButton = new QPushButton(QStringLiteral("후보 댓글 열기"));
+    auto *verifyButton = new QPushButton(QStringLiteral("선택 품번 확정"));
+    auto *copyButton = new QPushButton(QStringLiteral("결과 복사"));
+    auto *csvButton = new QPushButton(QStringLiteral("CSV 저장"));
+
+    actionLayout->addWidget(m_startButton);
+    actionLayout->addWidget(m_cancelButton);
+    actionLayout->addStretch();
+    actionLayout->addWidget(videoButton);
+    actionLayout->addWidget(commentButton);
+    actionLayout->addWidget(verifyButton);
+    actionLayout->addWidget(copyButton);
+    actionLayout->addWidget(csvButton);
+    layout->addLayout(actionLayout);
+
+    m_progressText = new QLabel(QStringLiteral("대기 중: API 키를 입력한 다음 조회 버튼을 누르세요."));
+    m_progressBar = new QProgressBar();
+    m_progressBar->setRange(0, 1);
+    m_progressBar->setValue(0);
+    layout->addWidget(m_progressText);
+    layout->addWidget(m_progressBar);
+
+    auto *splitter = new QSplitter(Qt::Vertical);
+    m_table = new QTableWidget();
+    m_table->setColumnCount(7);
+    m_table->setHorizontalHeaderLabels({
+        QStringLiteral("#"), QStringLiteral("영상 제목"), QStringLiteral("Video ID"),
+        QStringLiteral("대표 품번 후보"), QStringLiteral("댓글 작성자"),
+        QStringLiteral("상태"), QStringLiteral("조회 댓글")
+    });
+    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_table->setAlternatingRowColors(true);
+    m_table->setSortingEnabled(false);
+    m_table->verticalHeader()->setVisible(false);
+    m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    splitter->addWidget(m_table);
+
+    m_detailEdit = new QPlainTextEdit();
+    m_detailEdit->setReadOnly(true);
+    m_detailEdit->setPlaceholderText(QStringLiteral("결과 행을 선택하면 모든 후보와 원문 댓글이 표시됩니다."));
+    splitter->addWidget(m_detailEdit);
+    splitter->setStretchFactor(0, 4);
+    splitter->setStretchFactor(1, 2);
+    layout->addWidget(splitter, 1);
+
+    auto *footnote = new QLabel(QStringLiteral(
+        "주의: 공식 YouTube API는 '고정 댓글' 여부를 제공하지 않습니다. "
+        "영상 업로더의 댓글도 자동으로 확정하지 않으며, 원본을 확인한 후 확정하세요."));
+    footnote->setWordWrap(true);
+    layout->addWidget(footnote);
+
+    connect(m_testKeyButton, &QPushButton::clicked, this, &MainWindow::testApiKey);
+    connect(m_startButton, &QPushButton::clicked, this, &MainWindow::startExtraction);
+    connect(m_cancelButton, &QPushButton::clicked, this, &MainWindow::cancelExtraction);
+    connect(videoButton, &QPushButton::clicked, this, &MainWindow::openSelectedVideo);
+    connect(commentButton, &QPushButton::clicked, this, &MainWindow::openSelectedComment);
+    connect(verifyButton, &QPushButton::clicked, this, &MainWindow::verifySelected);
+    connect(copyButton, &QPushButton::clicked, this, &MainWindow::copyResults);
+    connect(csvButton, &QPushButton::clicked, this, &MainWindow::exportCsv);
+    connect(m_table, &QTableWidget::itemSelectionChanged, this, &MainWindow::showSelectedDetails);
+    statusBar()->showMessage(QStringLiteral("공식 YouTube Data API v3 | 종료 시 URL·설정 저장 (Windows API 키는 DPAPI 암호화)"));
+}
+
+void MainWindow::updateKeyDiagnostics()
+{
+    const QString value = m_apiKeyEdit->text().trimmed();
+    if (value.isEmpty())
+    {
+        m_keyDiagnostics->setText(QStringLiteral("키 미입력"));
+        return;
+    }
+
+    const QByteArray digest = QCryptographicHash::hash(value.toUtf8(), QCryptographicHash::Sha256)
+                                  .toHex().left(12);
+    const bool plausible = QRegularExpression(QStringLiteral("^AIza[A-Za-z0-9_-]{35}$"))
+                               .match(value).hasMatch();
+    m_keyDiagnostics->setText(
+        QStringLiteral("입력 키: %1자 / SHA-256 지문(앞 12자리): %2 / 일반적인 Google 키 형식: %3")
+            .arg(value.size())
+            .arg(QString::fromLatin1(digest))
+            .arg(plausible ? QStringLiteral("일치") : QStringLiteral("불일치 (형식 확인)")));
+}
+
+void MainWindow::testApiKey()
+{
+    if (m_running || m_api.busy())
+        return;
+    const QString key = m_apiKeyEdit->text().trimmed();
+    if (key.isEmpty())
+    {
+        QMessageBox::warning(this, QStringLiteral("API 키 필요"),
+                             QStringLiteral("먼저 API 키를 입력하세요."));
+        return;
+    }
+    m_api.setApiKey(key);
+    m_apiKeyEdit->setReadOnly(true);
+    m_testKeyButton->setEnabled(false);
+    m_startButton->setEnabled(false);
+    m_progressText->setText(QStringLiteral("videos.list API 키 테스트 중..."));
+    m_api.testApiKey();
+}
+
+void MainWindow::setRunning(bool running)
+{
+    m_running = running;
+    m_startButton->setEnabled(!running && !m_api.busy());
+    m_cancelButton->setEnabled(running);
+    m_testKeyButton->setEnabled(!running && !m_api.busy());
+    m_urlEdit->setReadOnly(running);
+    m_apiKeyEdit->setReadOnly(running);
+    m_pagesSpin->setEnabled(!running);
+}
+
+void MainWindow::startExtraction()
+{
+    if (m_running || m_api.busy())
+    {
+        QMessageBox::information(this, QStringLiteral("안내"),
+                                 QStringLiteral("이전 API 요청을 정리하는 중입니다. 다시 시도해 주세요."));
+        return;
+    }
+    const QString key = m_apiKeyEdit->text().trimmed();
+    if (key.isEmpty())
+    {
+        QMessageBox::warning(this, QStringLiteral("API Key 필요"),
+                             QStringLiteral("Google Cloud의 YouTube Data API v3 키를 입력하세요.\n"
+                                            "README.md에 발급 방법이 있습니다."));
+        return;
+    }
+
+    const QStringList lines = m_urlEdit->toPlainText().split(QRegularExpression("[\\r\\n]+"));
+    m_results.clear();
+    m_pendingRows.clear();
+    m_currentRow = -1;
+    m_doneCount = 0;
+    QSet<QString> seen;
+    for (const QString &raw : lines)
+    {
+        const QString input = raw.trimmed();
+        if (input.isEmpty())
+            continue;
+        VideoResult result;
+        result.input = input;
+        result.videoId = VideoUrlParser::extractId(input);
+        if (result.videoId.isEmpty())
+        {
+            result.error = QStringLiteral("잘못된 YouTube URL 또는 Video ID");
+            ++m_doneCount;
+        }
+        else if (seen.contains(result.videoId))
+            continue;
+        else
+        {
+            seen.insert(result.videoId);
+            m_pendingRows.enqueue(m_results.size());
+        }
+        m_results.append(result);
+    }
+
+    if (m_results.isEmpty())
+    {
+        QMessageBox::information(this, QStringLiteral("입력 필요"),
+                                 QStringLiteral("YouTube URL을 한 줄에 하나씩 입력하세요."));
+        return;
+    }
+
+    m_table->setRowCount(m_results.size());
+    for (int i = 0; i < m_results.size(); ++i)
+        refreshRow(i);
+    m_table->selectRow(0);
+    m_api.setApiKey(key);
+    setRunning(true);
+    updateProgress();
+    processNext();
+}
+
+void MainWindow::processNext()
+{
+    if (!m_running)
+        return;
+    if (m_pendingRows.isEmpty())
+    {
+        setRunning(false);
+        m_startButton->setEnabled(true);
+        m_progressText->setText(QStringLiteral("조회 완료. 후보를 선택해 고정 댓글을 확인하세요."));
+        updateProgress();
+        return;
+    }
+    m_currentRow = m_pendingRows.dequeue();
+    refreshRow(m_currentRow);
+    m_api.start(m_results[m_currentRow].videoId, m_pagesSpin->value());
+}
+
+void MainWindow::onVideoFinished(const VideoResult &result)
+{
+    if (!m_running || m_currentRow < 0 || m_currentRow >= m_results.size())
+        return;
+    VideoResult completed = result;
+    completed.input = m_results[m_currentRow].input;
+    m_results[m_currentRow] = completed;
+    refreshRow(m_currentRow);
+    ++m_doneCount;
+    m_currentRow = -1;
+    updateProgress();
+    processNext();
+}
+
+void MainWindow::cancelExtraction()
+{
+    if (!m_running)
+        return;
+    const int activeRow = m_currentRow;
+    m_pendingRows.clear();
+    m_currentRow = -1;
+    for (int i = 0; i < m_results.size(); ++i)
+    {
+        if (!m_results[i].fetched && m_results[i].error.isEmpty())
+        {
+            m_results[i].cancelled = true;
+            refreshRow(i);
+        }
+    }
+    m_api.cancel();
+    setRunning(false);
+    m_startButton->setEnabled(!m_api.busy());
+    m_progressText->setText(activeRow < 0
+                                ? QStringLiteral("조회 중단")
+                                : QStringLiteral("조회 중단: 현재 요청 취소 중"));
+    updateProgress();
+}
+
+int MainWindow::selectedIndex() const
+{
+    const int row = m_table->currentRow();
+    return row >= 0 && row < m_results.size() ? row : -1;
+}
+
+QString MainWindow::bestCode(const VideoResult &result) const
+{
+    if (result.isConfirmed())
+        return result.confirmedCode;
+    return result.candidates.isEmpty() ? QString() : result.candidates.first().code;
+}
+
+QString MainWindow::statusOf(const VideoResult &result) const
+{
+    if (result.isConfirmed())
+        return QStringLiteral("확정 (사용자 확인)");
+    if (result.cancelled)
+        return QStringLiteral("중단됨");
+    if (!result.error.isEmpty())
+        return QStringLiteral("오류: ") + result.error;
+    if (result.fetched)
+    {
+        if (result.candidates.isEmpty())
+            return result.pagesLimited ? QStringLiteral("후보 없음 (일부 조회)")
+                                       : QStringLiteral("후보 없음");
+        return result.pagesLimited ? QStringLiteral("검토 필요 (일부 조회)")
+                                   : QStringLiteral("검토 필요");
+    }
+    return QStringLiteral("조회 대기/진행");
+}
+
+void MainWindow::refreshRow(int index)
+{
+    const VideoResult &result = m_results.at(index);
+    const NumberCandidate *candidate = result.candidates.isEmpty() ? nullptr : &result.candidates.first();
+    const QString title = result.title.isEmpty() ? result.input : result.title;
+    const QString author = candidate ? (candidate->isChannelOwner
+                                 ? QStringLiteral("업로더: ") : QStringLiteral("댓글: "))
+                                    + candidate->author : QString();
+    const QStringList texts{
+        QString::number(index + 1), title, result.videoId,
+        bestCode(result), author, statusOf(result), QString::number(result.commentsScanned)
+    };
+    for (int col = 0; col < texts.size(); ++col)
+    {
+        QTableWidgetItem *item = m_table->item(index, col);
+        if (!item)
+        {
+            item = new QTableWidgetItem();
+            m_table->setItem(index, col, item);
+        }
+        item->setText(texts.at(col));
+        item->setToolTip(texts.at(col));
+    }
+    if (selectedIndex() == index)
+        showSelectedDetails();
+}
+
+void MainWindow::updateProgress()
+{
+    const int total = m_results.size();
+    m_progressBar->setRange(0, qMax(total, 1));
+    m_progressBar->setValue(m_doneCount);
+}
+
+void MainWindow::showSelectedDetails()
+{
+    const int row = selectedIndex();
+    if (row < 0)
+    {
+        m_detailEdit->clear();
+        return;
+    }
+    const VideoResult &result = m_results.at(row);
+    QStringList lines;
+    lines << QStringLiteral("영상: %1").arg(result.title)
+          << QStringLiteral("URL: %1").arg(VideoUrlParser::videoUrl(result.videoId))
+          << QStringLiteral("상태: %1").arg(statusOf(result))
+          << QStringLiteral("스캔: %1개 댓글 / %2페이지%3")
+                 .arg(result.commentsScanned).arg(result.pagesScanned)
+                 .arg(result.pagesLimited ? QStringLiteral(" (조회 제한으로 일부만 분석)") : QString());
+    if (result.isConfirmed())
+        lines << QStringLiteral("확정 품번: %1 [%2]").arg(result.confirmedCode,
+                                                    result.confirmationSource);
+    if (!result.error.isEmpty())
+        lines << QStringLiteral("오류: %1").arg(result.error);
+    lines << QStringLiteral("\n품번 후보: %1건 (자동 확정 아님)").arg(result.candidates.size());
+
+    for (int i = 0; i < result.candidates.size(); ++i)
+    {
+        const NumberCandidate &candidate = result.candidates.at(i);
+        lines << QStringLiteral("\n[%1] %2").arg(i + 1).arg(candidateLabel(candidate))
+              << QStringLiteral("댓글: %1")
+                     .arg(VideoUrlParser::commentUrl(result.videoId, candidate.commentId))
+              << QStringLiteral("원문: %1").arg(candidate.text.left(1600));
+    }
+    m_detailEdit->setPlainText(lines.join('\n'));
+}
+
+void MainWindow::openSelectedVideo()
+{
+    const int row = selectedIndex();
+    if (row >= 0 && !m_results[row].videoId.isEmpty())
+        QDesktopServices::openUrl(QUrl(VideoUrlParser::videoUrl(m_results[row].videoId)));
+}
+
+void MainWindow::openSelectedComment()
+{
+    const int row = selectedIndex();
+    if (row < 0 || m_results[row].videoId.isEmpty())
+        return;
+    const VideoResult &result = m_results.at(row);
+    QString id = result.isConfirmed() ? result.confirmedCommentId : QString();
+    if (id.isEmpty() && !result.candidates.isEmpty())
+    {
+        QStringList names;
+        for (int i = 0; i < result.candidates.size(); ++i)
+            names << QStringLiteral("[%1] %2").arg(i + 1).arg(candidateLabel(result.candidates[i]));
+        bool ok = false;
+        const QString selected = QInputDialog::getItem(this, QStringLiteral("댓글 후보"),
+            QStringLiteral("열어볼 댓글 후보:"), names, 0, false, &ok);
+        if (!ok)
+            return;
+        const int index = names.indexOf(selected);
+        if (index >= 0)
+            id = result.candidates[index].commentId;
+    }
+    QDesktopServices::openUrl(QUrl(VideoUrlParser::commentUrl(result.videoId, id)));
+}
+
+void MainWindow::verifySelected()
+{
+    const int row = selectedIndex();
+    if (row < 0 || m_results[row].videoId.isEmpty())
+        return;
+    VideoResult &result = m_results[row];
+
+    QStringList choices;
+    for (int i = 0; i < result.candidates.size(); ++i)
+        choices << QStringLiteral("[%1] %2").arg(i + 1).arg(candidateLabel(result.candidates[i]));
+    choices << QStringLiteral("직접 입력 (API에서 후보를 찾지 못한 경우)");
+
+    bool ok = false;
+    const QString selected = QInputDialog::getItem(this, QStringLiteral("품번 선택"),
+        QStringLiteral("유튜브 원본의 고정 댓글과 대조할 품번을 선택하세요."),
+        choices, 0, false, &ok);
+    if (!ok)
+        return;
+
+    const int index = choices.indexOf(selected);
+    QString code;
+    QString commentId;
+    QString source;
+    if (index < 0 || index == result.candidates.size())
+    {
+        code = QInputDialog::getText(this, QStringLiteral("품번 직접 입력"),
+            QStringLiteral("7~8자리 숫자, 끝의 _ 허용:"), QLineEdit::Normal, QString(), &ok).trimmed();
+        if (!ok)
+            return;
+        static const QRegularExpression regex("^[0-9]{7,8}_?$");
+        if (!regex.match(code).hasMatch())
+        {
+            QMessageBox::warning(this, QStringLiteral("형식 오류"),
+                                 QStringLiteral("품번은 숫자 7~8자리, 끝의 _만 허용합니다."));
+            return;
+        }
+        source = QStringLiteral("수동 입력");
+    }
+    else
+    {
+        const NumberCandidate &candidate = result.candidates[index];
+        code = candidate.code;
+        commentId = candidate.commentId;
+        source = QStringLiteral("API 댓글 후보");
+    }
+
+    if (QMessageBox::question(this, QStringLiteral("사용자 확인"),
+            QStringLiteral("유튜브 원본의 고정 댓글을 직접 확인하셨습니까?\n\n"
+                           "품번: %1\n\n확정하면 사용자 확인으로 기록됩니다.").arg(code),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    result.confirmedCode = code;
+    result.confirmedCommentId = commentId;
+    result.confirmationSource = source;
+    refreshRow(row);
+}
+
+void MainWindow::copyResults()
+{
+    if (m_results.isEmpty())
+        return;
+    QStringList lines;
+    lines << QStringLiteral("Video ID\t품번\t상태");
+    for (const VideoResult &result : m_results)
+        lines << QStringLiteral("%1\t%2\t%3").arg(result.videoId, bestCode(result), statusOf(result));
+    QApplication::clipboard()->setText(lines.join('\n'));
+    statusBar()->showMessage(QStringLiteral("영상 ID / 품번 / 확인 상태가 클립보드에 복사되었습니다."), 5000);
+}
+
+void MainWindow::exportCsv()
+{
+    if (m_results.isEmpty())
+        return;
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("CSV 저장"),
+        QStringLiteral("youtube_numbers.csv"), QStringLiteral("CSV (*.csv)"));
+    if (path.isEmpty())
+        return;
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+    {
+        QMessageBox::warning(this, QStringLiteral("저장 실패"), file.errorString());
+        return;
+    }
+
+    QStringList lines;
+    lines << QStringLiteral("번호,영상 URL,영상 제목,Video ID,품번,상태,품번 출처,댓글 수,조회 페이지,일부 조회,오류");
+    for (int i = 0; i < m_results.size(); ++i)
+    {
+        const VideoResult &result = m_results.at(i);
+        const QStringList cells{
+            QString::number(i + 1), VideoUrlParser::videoUrl(result.videoId), result.title,
+            result.videoId, bestCode(result), statusOf(result),
+            result.isConfirmed() ? result.confirmationSource
+                                 : (result.candidates.isEmpty() ? QString() :
+                                   (result.candidates.first().isChannelOwner
+                                        ? QStringLiteral("업로더 댓글 후보")
+                                        : QStringLiteral("일반 댓글 후보"))),
+            QString::number(result.commentsScanned), QString::number(result.pagesScanned),
+            result.pagesLimited ? QStringLiteral("예") : QStringLiteral("아니요"),
+            result.error
+        };
+        QStringList escaped;
+        for (const QString &cell : cells)
+            escaped << escapeCsv(cell);
+        lines << escaped.join(',');
+    }
+    const QByteArray csv = QByteArray("\xEF\xBB\xBF") + lines.join("\r\n").toUtf8() + "\r\n";
+    if (file.write(csv) != csv.size() || !file.commit())
+    {
+        QMessageBox::warning(this, QStringLiteral("저장 실패"), file.errorString());
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("CSV 저장 완료: %1").arg(path), 6000);
+}

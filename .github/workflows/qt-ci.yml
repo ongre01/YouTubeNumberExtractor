@@ -1,0 +1,22 @@
+name: Qt 6 CI
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qmake6
+      - name: Build application
+        run: |
+          mkdir build && cd build
+          qmake6 ../YouTubeNumberExtractor.pro CONFIG+=release
+          make -j2
+      - name: Build and run tests
+        run: |
+          mkdir -p tests/build && cd tests/build
+          qmake6 ../CoreTests.pro
+          make -j2
+          ./CoreTests
