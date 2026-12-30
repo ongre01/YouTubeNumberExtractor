@@ -24,4 +24,8 @@ HEADERS += \
     src/Models.h
 
 
-win32: LIBS += -lcrypt32
+win32 {
+    SOURCES += src/ChromeDnsClient.cpp
+    HEADERS += src/ChromeDnsClient.h
+    LIBS += -lcrypt32 -lole32 -lshell32 -luuid
+}

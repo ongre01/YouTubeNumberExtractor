@@ -1,5 +1,9 @@
 #include "OneJavDownloader.h"
 
+#ifdef Q_OS_WIN
+#include "ChromeDnsClient.h"
+#endif
+
 #include <QFileInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -90,16 +94,17 @@ bool readValue(std::string_view &data, int depth, bool info = false)
 }
 }
 
-OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *parent)
+OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *parent, const QUrl &site)
     : QObject(parent)
     , m_network(network)
+    , m_site(site)
 {
     m_timer.setSingleShot(true);
     connect(&m_timer, &QTimer::timeout, this, &OneJavDownloader::request);
 }
 
 bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString &directory,
-                             QString &error)
+                             QString &error, const QString &chromeShortcut)
 {
     error.clear();
     if (busy())
@@ -133,6 +138,33 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
         error = QStringLiteral("다운로드 폴더를 사용할 수 없습니다: %1").arg(directory);
         return false;
     }
+    if (!chromeShortcut.isEmpty())
+    {
+#ifdef Q_OS_WIN
+        auto *chrome = new ChromeDnsClient(this);
+        if (!chrome->configure(chromeShortcut, error))
+        {
+            delete chrome;
+            return false;
+        }
+        m_chrome = chrome;
+        connect(chrome, &ChromeDnsClient::ready, this, [this]()
+        {
+            m_waitingForChrome = true;
+            emit chromeConfirmationRequired();
+        });
+        connect(chrome, &ChromeDnsClient::received, this, &OneJavDownloader::receive);
+        connect(chrome, &ChromeDnsClient::failed, this, [this](const QString &message)
+        {
+            complete(Outcome::Failed, message);
+            if (busy())
+                cancel();
+        });
+#else
+        error = QStringLiteral("Chrome 보안 DNS 바로가기는 Windows에서만 사용할 수 있습니다.");
+        return false;
+#endif
+    }
     m_directory = QDir(directory);
     m_pending = numbers;
     m_details.clear();
@@ -140,6 +172,17 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
     nextNumber();
     return true;
 }
+
+#ifdef Q_OS_WIN
+void OneJavDownloader::confirmChrome()
+{
+    if (m_waitingForChrome)
+    {
+        m_waitingForChrome = false;
+        m_timer.start(0);
+    }
+}
+#endif
 
 void OneJavDownloader::nextNumber()
 {
@@ -168,10 +211,24 @@ void OneJavDownloader::request()
         return;
     }
 
+#ifdef Q_OS_WIN
+    if (m_chrome && !m_chrome->isReady())
+    {
+        emit progress(m_details.size(), m_details.size() + m_pending.size(),
+                      QStringLiteral("OneJAV: Chrome 보안 DNS 창 여는 중"));
+        if (!busy())
+            return;
+        m_lastRequest.start();
+        m_chrome->open(m_site);
+        return;
+    }
+#endif
+
     QUrl url = m_download;
     if (url.isEmpty())
     {
-        url = QUrl(QStringLiteral("https://onejav.com/search/") + m_pending.first());
+        url = m_site;
+        url.setPath(QStringLiteral("/search/") + m_pending.first());
         if (m_page > 1)
             url.setQuery(QStringLiteral("page=%1").arg(m_page));
     }
@@ -181,6 +238,21 @@ void OneJavDownloader::request()
                          QNetworkRequest::SameOriginRedirectPolicy);
     request.setMaximumRedirectsAllowed(3);
     m_lastRequest.start();
+#ifdef Q_OS_WIN
+    if (m_chrome)
+        m_chrome->get(request, maxResponseBytes);
+    else
+#endif
+        requestWithQt(request);
+    if (busy())
+        emit progress(m_details.size(), m_details.size() + m_pending.size(),
+                      QStringLiteral("OneJAV: %1 · %2").arg(m_pending.first(),
+                          m_download.isEmpty() ? QStringLiteral("검색 중 (%1페이지)").arg(m_page)
+                                               : QStringLiteral(".torrent 다운로드 중")));
+}
+
+void OneJavDownloader::requestWithQt(const QNetworkRequest &request)
+{
     m_reply = m_network.get(request);
     m_reply->setReadBufferSize(maxResponseBytes + 1);
     connect(m_reply, &QNetworkReply::readyRead, this, [this]()
@@ -197,26 +269,35 @@ void OneJavDownloader::request()
         m_reply = nullptr;
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QString error;
         if (reply->error() != QNetworkReply::NoError || status != 200)
-        {
-            const QString message = status == 429 ? QStringLiteral("요청 한도 초과 (HTTP 429)")
-                : status == 0 ? QStringLiteral("OneJAV 연결 실패: %1").arg(reply->errorString())
-                              : QStringLiteral("요청 실패 (HTTP %1, 네트워크 코드 %2)")
-                                    .arg(status).arg(int(reply->error()));
-            complete(Outcome::Failed, message);
-            if (status == 429 && busy())
-                cancel();
-            return;
-        }
-        if (m_download.isEmpty())
-            readSearchPage(reply->url(), reply->readAll());
-        else
-            saveTorrent(reply->readAll());
+            error = status == 0 ? QStringLiteral("OneJAV 연결 실패: %1").arg(reply->errorString())
+                                : QStringLiteral("요청 실패 (HTTP %1, 네트워크 코드 %2)")
+                                      .arg(status).arg(int(reply->error()));
+        receive(reply->url(), status, error.isEmpty() ? reply->readAll() : QByteArray(), error);
     });
-    emit progress(m_details.size(), m_details.size() + m_pending.size(),
-                  QStringLiteral("OneJAV: %1 · %2").arg(m_pending.first(),
-                      m_download.isEmpty() ? QStringLiteral("검색 중 (%1페이지)").arg(m_page)
-                                           : QStringLiteral(".torrent 다운로드 중")));
+}
+
+void OneJavDownloader::receive(const QUrl &url, int status, const QByteArray &body, const QString &error)
+{
+    if (status != 200 || !error.isEmpty())
+    {
+        QString message = error;
+        if (status == 429)
+            message = QStringLiteral("요청 한도 초과 (HTTP 429)");
+        else if (status == 403)
+            message = QStringLiteral("OneJAV 접근 거부 (HTTP 403)");
+        else if (message.isEmpty())
+            message = QStringLiteral("요청 실패 (HTTP %1)").arg(status);
+        complete(Outcome::Failed, message);
+        if ((status == 403 || status == 429) && busy())
+            cancel();
+        return;
+    }
+    if (m_download.isEmpty())
+        readSearchPage(url, body);
+    else
+        saveTorrent(body);
 }
 
 void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &body)
@@ -242,8 +323,8 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
         const QString href = links.next().captured(2).replace(QStringLiteral("&amp;"), QStringLiteral("&"));
         QUrl url = pageUrl.resolved(QUrl(href, QUrl::StrictMode));
         url.setFragment({});
-        if (!url.isValid() || url.scheme() != pageUrl.scheme() || url.host() != pageUrl.host()
-            || url.port(443) != 443 || !url.userInfo().isEmpty())
+        if (!url.isValid() || url.scheme() != m_site.scheme() || url.host() != m_site.host()
+            || url.port(443) != m_site.port(443) || !url.userInfo().isEmpty())
             continue;
         if (url.path() == pageUrl.path()
             && QUrlQuery(url).queryItemValue("page") == QString::number(m_page + 1))
@@ -355,6 +436,16 @@ void OneJavDownloader::cancel()
 
 void OneJavDownloader::finish(bool cancelled)
 {
+#ifdef Q_OS_WIN
+    if (m_chrome)
+    {
+        m_waitingForChrome = false;
+        m_chrome->disconnect(this);
+        m_chrome->stop();
+        m_chrome->deleteLater();
+        m_chrome = nullptr;
+    }
+#endif
     m_pending.clear();
     emit finished(m_saved, m_details.size() - m_saved - m_failed, m_failed, cancelled, m_details);
 }

@@ -1,6 +1,9 @@
 #include "MainWindow.h"
 
 #include "AppSettings.h"
+#ifdef Q_OS_WIN
+#include "ChromeDnsClient.h"
+#endif
 
 #include "VideoUrlParser.h"
 
@@ -112,6 +115,21 @@ MainWindow::MainWindow(QWidget *parent)
         m_progressBar->setValue(done);
         m_progressText->setText(description);
     });
+#ifdef Q_OS_WIN
+    connect(&m_torrents, &OneJavDownloader::chromeConfirmationRequired, this, [this]()
+    {
+        QMessageBox check(QMessageBox::Question, QStringLiteral("Chrome 보안 DNS 연결 확인"),
+            QStringLiteral("새 Chrome 창에서 OneJAV 첫 화면이 정상적으로 열리면 확인을 눌러 검색을 시작하세요.\n"
+                           "접근이 거부되면 취소하세요. 작업이 끝나면 이 임시 창은 자동으로 닫힙니다."),
+            QMessageBox::Ok | QMessageBox::Cancel, this);
+        check.setDefaultButton(QMessageBox::Cancel);
+        connect(&m_torrents, &OneJavDownloader::finished, &check, &QMessageBox::reject);
+        if (check.exec() == QMessageBox::Ok)
+            m_torrents.confirmChrome();
+        else
+            m_torrents.cancel();
+    });
+#endif
     connect(&m_torrents, &OneJavDownloader::selectionRequired, this,
             [this](const QString &number, const QStringList &choices)
     {
@@ -606,17 +624,26 @@ void MainWindow::downloadTorrents()
                              QStringLiteral("시스템 다운로드 폴더를 찾지 못했습니다."));
         return;
     }
+    QString shortcut;
+    QString connection;
+#ifdef Q_OS_WIN
+    shortcut = ChromeDnsClient::findShortcut();
+    connection = shortcut.isEmpty()
+        ? QStringLiteral("Chrome - 보안 DNS.lnk가 없어 Qt로 직접 연결합니다.\n")
+        : QStringLiteral("Chrome - 보안 DNS.lnk의 설정으로 OneJAV 임시 창을 엽니다.\n"
+                         "첫 화면을 확인한 뒤 이 프로그램으로 돌아와 검색을 시작하세요.\n");
+#endif
     if (QMessageBox::question(this, QStringLiteral("OneJAV .torrent 일괄 저장"),
             QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
                            "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
-                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n\n"
+                           "%1저장 위치: %2\n같은 이름의 파일은 건너뜁니다.\n\n"
                            "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
-                .arg(QDir::toNativeSeparators(directory)),
+                .arg(connection, QDir::toNativeSeparators(directory)),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
     QString error;
-    if (!m_torrents.start(m_results, directory, error))
+    if (!m_torrents.start(m_results, directory, error, shortcut))
     {
         QMessageBox::warning(this, QStringLiteral("OneJAV 다운로드 실패"), error);
         return;

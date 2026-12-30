@@ -3,6 +3,12 @@
 #include "AppSettings.h"
 #include "OneJavDownloader.h"
 
+#ifdef Q_OS_WIN
+#include "ChromeDnsClient.h"
+#include <QTcpServer>
+#include <QTcpSocket>
+#endif
+
 #include <QBuffer>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -300,6 +306,156 @@ private slots:
         QCOMPARE(network.requests.size(), 1);
         QVERIFY(QDir(temp.path()).isEmpty());
     }
+
+    void stopsOneJavBatchOnAccessDenied()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        const QUrl first("https://onejav.com/search/1234567");
+        network.responses[first] = {403, "<html>Forbidden</html>"};
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("1234567\n7654321")}, temp.path(), error),
+                 qPrintable(error));
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(network.requests, QList<QUrl>{first});
+        QCOMPARE(finished.first().at(2).toInt(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QVERIFY(finished.first().at(4).toStringList().first().contains("HTTP 403"));
+        QVERIFY(QDir(temp.path()).isEmpty());
+    }
+
+#ifdef Q_OS_WIN
+    void invalidChromeShortcutDoesNotFallBackToQt()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        QString error;
+        QVERIFY(!downloader.start({fromComment("1234567")}, temp.path(), error,
+                                  temp.filePath("missing.lnk")));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!downloader.busy());
+        QVERIFY(network.requests.isEmpty());
+    }
+
+    void cancelsBeforeOpeningChromeWithoutDirectRequests()
+    {
+        const QString shortcut = ChromeDnsClient::findShortcut();
+        if (shortcut.isEmpty())
+            QSKIP("Chrome secure DNS shortcut is not installed");
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        connect(&downloader, &OneJavDownloader::progress, &downloader, &OneJavDownloader::cancel);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("1234567")}, temp.path(), error, shortcut),
+                 qPrintable(error));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QVERIFY(network.requests.isEmpty());
+    }
+
+    void chromeDnsSavesBatchAfterConfirmation()
+    {
+        const QString shortcut = ChromeDnsClient::findShortcut();
+        if (shortcut.isEmpty())
+            QSKIP("Chrome secure DNS shortcut is not installed");
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QUrl site(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort()));
+        const QByteArray first = "/torrent/fc2ppv0012345/download/1/a.torrent";
+        const QByteArray second = "/torrent/2345678/download/2/b.torrent";
+        const QByteArray binary = QByteArray("d4:infod6:lengthi57425920e4:name1:x12:piece lengthi16384e6:pieces70100:")
+                                  + QByteArray(70000, '\xff') + QByteArray(100, '\0') + "ee";
+        QList<QByteArray> requests;
+        connect(&server, &QTcpServer::newConnection, &server, [&]()
+        {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket]()
+            {
+                if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n"))
+                    return;
+                const auto path = socket->readAll().split(' ').value(1);
+                if (path != "/favicon.ico")
+                    requests.append(path);
+                QByteArray headers, body;
+                if (path == "/")
+                {
+                    headers = "200 OK\r\nContent-Type: text/html";
+                    body = "<title>Qt Test</title><link rel='icon' href='data:,'>";
+                }
+                else if (path == "/search/0012345")
+                    headers = "302 Found\r\nLocation: /results";
+                else if (path == "/results" || path == "/search/2345678")
+                {
+                    headers = "200 OK\r\nContent-Type: text/html";
+                    body = "<a href='" + (path == "/results" ? first : second)
+                           + "'>download</a><img src='/unexpected'>";
+                }
+                else if (path == first || path == second)
+                {
+                    headers = "200 OK\r\nContent-Type: application/x-bittorrent\r\n"
+                              "Content-Disposition: attachment; filename=fixture.torrent";
+                    body = binary;
+                }
+                else if (path == "/search/3456789")
+                    headers = "302 Found\r\nLocation: https://example.invalid/blocked";
+                else if (path == "/search/4567890")
+                {
+                    headers = "200 OK\r\nContent-Type: text/html";
+                    body = QByteArray(8 * 1024 * 1024 + 1, 'x');
+                }
+                else
+                    headers = "403 Forbidden";
+                socket->write("HTTP/1.1 " + headers + "\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        OneJavDownloader downloader(network, nullptr, site);
+        QSignalSpy ready(&downloader, &OneJavDownloader::chromeConfirmationRequired);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("0012345_\n2345678\n3456789"),
+                                   fromComment("0012345\n4567890\n5678901\n6789012")},
+                                  temp.path(), error, shortcut), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT((!ready.isEmpty() && !requests.isEmpty()) || !finished.isEmpty(), 22000);
+        if (!finished.isEmpty())
+            QFAIL(qPrintable(finished.first().at(4).toStringList().join('\n')));
+        QCOMPARE(requests, QList<QByteArray>{"/"});
+        downloader.confirmChrome();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 40000);
+        QVERIFY(network.requests.isEmpty());
+        const auto details = finished.first().at(4).toStringList();
+        QVERIFY2(finished.first().at(0).toInt() == 2, qPrintable(details.join('\n')));
+        QCOMPARE(finished.first().at(2).toInt(), 3);
+        QVERIFY(finished.first().at(3).toBool());
+        QCOMPARE(details.size(), 5);
+        QVERIFY(details.at(2).contains(QStringLiteral("리디렉션")));
+        QVERIFY(details.at(3).contains(QStringLiteral("크기")));
+        QVERIFY(details.at(4).contains("HTTP 403"));
+        QCOMPARE(requests, QList<QByteArray>({"/", "/search/0012345", "/results", first,
+                                              "/search/2345678", second, "/search/3456789",
+                                              "/search/4567890", "/search/5678901"}));
+        for (const auto &name : {"0012345.torrent", "2345678.torrent"})
+        {
+            QFile file(temp.filePath(name));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), binary);
+        }
+    }
+#endif
 };
 
 QTEST_GUILESS_MAIN(CoreTests)
