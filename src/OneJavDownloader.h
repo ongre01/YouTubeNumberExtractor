@@ -19,10 +19,12 @@ class OneJavDownloader : public QObject
     Q_OBJECT
 
 public:
+    enum class Connection { Direct, ChromeDns };
+
     explicit OneJavDownloader(QNetworkAccessManager &network, QObject *parent = nullptr,
                               const QUrl &site = QUrl(QStringLiteral("https://onejav.com/")));
     bool start(const QVector<VideoResult> &results, const QString &directory, QString &error,
-               const QString &chromeShortcut = {});
+               Connection connection = Connection::Direct);
     bool busy() const { return !m_pending.isEmpty(); }
 #ifdef Q_OS_WIN
     void confirmChrome();

@@ -104,7 +104,7 @@ OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *pare
 }
 
 bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString &directory,
-                             QString &error, const QString &chromeShortcut)
+                             QString &error, Connection connection)
 {
     error.clear();
     if (busy())
@@ -138,11 +138,11 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
         error = QStringLiteral("다운로드 폴더를 사용할 수 없습니다: %1").arg(directory);
         return false;
     }
-    if (!chromeShortcut.isEmpty())
+    if (connection == Connection::ChromeDns)
     {
 #ifdef Q_OS_WIN
         auto *chrome = new ChromeDnsClient(this);
-        if (!chrome->configure(chromeShortcut, error))
+        if (!chrome->configure(error))
         {
             delete chrome;
             return false;
@@ -161,7 +161,7 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
                 cancel();
         });
 #else
-        error = QStringLiteral("Chrome 보안 DNS 바로가기는 Windows에서만 사용할 수 있습니다.");
+        error = QStringLiteral("Chrome 보안 DNS 연결은 Windows에서만 사용할 수 있습니다.");
         return false;
 #endif
     }

@@ -60,11 +60,10 @@ Qt Windows 패키지는 `qmake.exe`로 설치되는 경우가 있으므로 해�
 
 ### Windows에서 Chrome 보안 DNS 사용
 
-- `Chrome - 보안 DNS.lnk`를 실행 파일 옆에 둡니다. 저장소 안의 `build` 폴더에서 실행하는 경우에는 프로젝트 루트에 있는 바로가기도 인식합니다. 실행 파일 옆의 바로가기가 우선입니다.
-- 바로가기는 설치된 Google Chrome을 대상으로 하며 `--user-data-dir="전용 프로필 경로"`가 있어야 합니다. 해당 바로가기로 Chrome을 열어 **설정 → 개인정보 및 보안 → 보안 → 보안 DNS 사용**에서 HTTPS 제공업체를 직접 선택하세요. 바로가기와 프로필은 PC별로 설정하며 배포 파일에 포함하지 않습니다.
-- 확인 창에 연결 방식이 표시됩니다. 보안 DNS 사용 시 **새 Chrome 창에서 OneJAV 첫 화면이 정상적으로 열리는지 확인한 다음 프로그램으로 돌아와 `확인`**을 누릅니다. 접근이 거부되면 `취소`하세요. 검색 페이지와 `.torrent` 요청을 모두 같은 임시 Chrome에서 처리하며, 완료 또는 중단 시 임시 창은 닫힙니다.
-- 기존 프로필의 `Local State`에서 보안 DNS 모드와 제공업체 설정만 임시 프로필에 복사합니다. 열려 있는 Chrome 창이나 기존 로그인 쿠키를 사용하지 않으므로 Chrome을 미리 종료할 필요가 없습니다.
-- 바로가기가 없으면 기존 Qt 직접 연결을 사용합니다. 바로가기가 있는데 설정을 읽지 못하거나 Chrome 실행에 실패하면 Qt로 자동 전환하지 않고 오류를 알립니다.
+- **다른 PC에는 Google Chrome만 설치하면 됩니다.** `Chrome - 보안 DNS.lnk`나 기존 Chrome 프로필을 복사할 필요가 없습니다. 앱이 Windows의 시스템 및 사용자별 기본 설치 위치(`ProgramW6432`, `ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA` 아래 `Google\Chrome\Application\chrome.exe`)를 확인합니다.
+- 일괄 저장 확인 창에서 **Chrome 보안 DNS(Cloudflare) 사용**이 기본으로 선택됩니다. 임시 프로필에만 Cloudflare DNS over HTTPS(`https://cloudflare-dns.com/dns-query`)를 설정합니다. 기존 Chrome 설정이나 로그인 쿠키를 읽거나 변경하지 않으며, Chrome을 미리 종료할 필요가 없습니다.
+- **새 Chrome 창에서 OneJAV 첫 화면이 정상적으로 열리는지 확인한 다음 프로그램으로 돌아와 `확인`**을 누릅니다. 접근이 거부되면 `취소`하세요. 검색과 `.torrent` 요청을 같은 임시 Chrome에서 처리하며, 완료 또는 중단 시 임시 창은 닫힙니다.
+- 선택을 해제하면 Qt로 직접 연결합니다. Chrome을 찾지 못한 경우에는 직접 연결한다는 안내를 확인한 뒤 진행할 수 있습니다. Chrome 사용을 선택한 후 설정 또는 실행에 실패하면 Qt로 자동 전환하지 않고 오류를 알립니다.
 
 ### 저장 절차
 
@@ -101,7 +100,7 @@ YouTubeNumberExtractor/
 │  ├─ AppSettings.h/.cpp        # QSettings INI 저장, Windows DPAPI 암호화
 │  ├─ YouTubeApiClient.h/.cpp   # 공식 API 비동기 호출, 페이지네이션
 │  ├─ OneJavDownloader.h/.cpp   # 모든 품번 후보 일괄 검색 및 .torrent 저장
-│  ├─ ChromeDnsClient.h/.cpp    # Windows Chrome 바로가기의 보안 DNS 설정을 이용한 요청
+│  ├─ ChromeDnsClient.h/.cpp    # Windows Chrome 자동 탐색 및 임시 프로필의 보안 DNS 요청
 │  ├─ CommentAnalyzer.h/.cpp    # 품번 후보 추출
 │  ├─ VideoUrlParser.h/.cpp     # URL 검증, Video ID 추출
 │  └─ Models.h                  # 결과/후보 데이터 모델
@@ -121,7 +120,7 @@ make -j2
 ./CoreTests
 ```
 
-Windows에서 바로가기가 있으면 실제 Chrome 창과 로컬 테스트 서버로 확인 대기, 검색, `.torrent` 일괄 저장, 크기 제한과 접근 거부 처리를 검증합니다. 이 테스트는 OneJAV에 요청하지 않으며 바로가기가 없으면 Chrome 연동 테스트를 건너뜁니다.
+Windows에서는 Chrome 미설치 및 사용자별 설치 환경을 모의 검증합니다. Chrome이 설치되어 있으면 바로가기 없이 실제 Chrome 창과 로컬 테스트 서버로 확인 대기, 검색, `.torrent` 일괄 저장, 크기 제한과 접근 거부 처리를 검증합니다. 이 테스트는 OneJAV에 요청하지 않습니다.
 
 ## 참조 문서
 

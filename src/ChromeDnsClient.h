@@ -14,8 +14,8 @@ public:
     explicit ChromeDnsClient(QObject *parent = nullptr);
     ~ChromeDnsClient() override;
 
-    static QString findShortcut();
-    bool configure(const QString &shortcut, QString &error);
+    static QString findExecutable();
+    bool configure(QString &error);
     void open(const QUrl &home);
     bool isReady() const { return !m_session.isEmpty(); }
     void get(const QNetworkRequest &request, int maxBytes);

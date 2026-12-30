@@ -5,6 +5,8 @@
 
 #ifdef Q_OS_WIN
 #include "ChromeDnsClient.h"
+#include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QTcpServer>
 #include <QTcpSocket>
 #endif
@@ -328,25 +330,49 @@ private slots:
     }
 
 #ifdef Q_OS_WIN
-    void invalidChromeShortcutDoesNotFallBackToQt()
+    void chromeDnsDetectsFreshUserInstallWithoutDirectFallback()
     {
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
+        const auto roots = {"ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"};
+        const auto original = QProcessEnvironment::systemEnvironment();
+        const auto restore = qScopeGuard([&]()
+        {
+            for (const char *name : roots)
+            {
+                if (original.contains(name))
+                    qputenv(name, original.value(name).toLocal8Bit());
+                else
+                    qunsetenv(name);
+            }
+        });
+        for (const char *name : roots)
+            QVERIFY(qputenv(name, QDir::toNativeSeparators(temp.filePath(name)).toLocal8Bit()));
+
         TestNetwork network;
         OneJavDownloader downloader(network);
+        const auto connection = OneJavDownloader::Connection::ChromeDns;
         QString error;
-        QVERIFY(!downloader.start({fromComment("1234567")}, temp.path(), error,
-                                  temp.filePath("missing.lnk")));
-        QVERIFY(!error.isEmpty());
+        QVERIFY(!downloader.start({fromComment("1234567")}, temp.path(), error, connection));
+        QVERIFY(error.contains("Chrome"));
         QVERIFY(!downloader.busy());
+        QVERIFY(network.requests.isEmpty());
+
+        QFile chrome(temp.filePath("LOCALAPPDATA/Google/Chrome/Application/chrome.exe"));
+        QVERIFY(QDir().mkpath(QFileInfo(chrome).absolutePath()));
+        QVERIFY(chrome.open(QIODevice::WriteOnly));
+        chrome.close();
+        QCOMPARE(ChromeDnsClient::findExecutable(), chrome.fileName());
+        QVERIFY2(downloader.start({fromComment("1234567")}, temp.path(), error, connection),
+                 qPrintable(error));
+        downloader.cancel();
         QVERIFY(network.requests.isEmpty());
     }
 
     void cancelsBeforeOpeningChromeWithoutDirectRequests()
     {
-        const QString shortcut = ChromeDnsClient::findShortcut();
-        if (shortcut.isEmpty())
-            QSKIP("Chrome secure DNS shortcut is not installed");
+        if (ChromeDnsClient::findExecutable().isEmpty())
+            QSKIP("Google Chrome is not installed");
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
         TestNetwork network;
@@ -354,7 +380,8 @@ private slots:
         QSignalSpy finished(&downloader, &OneJavDownloader::finished);
         connect(&downloader, &OneJavDownloader::progress, &downloader, &OneJavDownloader::cancel);
         QString error;
-        QVERIFY2(downloader.start({fromComment("1234567")}, temp.path(), error, shortcut),
+        QVERIFY2(downloader.start({fromComment("1234567")}, temp.path(), error,
+                                  OneJavDownloader::Connection::ChromeDns),
                  qPrintable(error));
         QTRY_COMPARE(finished.size(), 1);
         QVERIFY(finished.first().at(3).toBool());
@@ -363,9 +390,8 @@ private slots:
 
     void chromeDnsSavesBatchAfterConfirmation()
     {
-        const QString shortcut = ChromeDnsClient::findShortcut();
-        if (shortcut.isEmpty())
-            QSKIP("Chrome secure DNS shortcut is not installed");
+        if (ChromeDnsClient::findExecutable().isEmpty())
+            QSKIP("Google Chrome is not installed");
 
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
@@ -429,7 +455,8 @@ private slots:
         QString error;
         QVERIFY2(downloader.start({fromComment("0012345_\n2345678\n3456789"),
                                    fromComment("0012345\n4567890\n5678901\n6789012")},
-                                  temp.path(), error, shortcut), qPrintable(error));
+                                  temp.path(), error, OneJavDownloader::Connection::ChromeDns),
+                 qPrintable(error));
         QTRY_VERIFY_WITH_TIMEOUT((!ready.isEmpty() && !requests.isEmpty()) || !finished.isEmpty(), 22000);
         if (!finished.isEmpty())
             QFAIL(qPrintable(finished.first().at(4).toStringList().join('\n')));

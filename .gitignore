@@ -6,5 +6,6 @@ tests/build/
 *.obj
 *.o
 *.exe
+*.lnk
 Makefile
 .DS_Store

@@ -8,6 +8,7 @@
 #include "VideoUrlParser.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QCloseEvent>
@@ -624,26 +625,33 @@ void MainWindow::downloadTorrents()
                              QStringLiteral("시스템 다운로드 폴더를 찾지 못했습니다."));
         return;
     }
-    QString shortcut;
-    QString connection;
+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("OneJAV .torrent 일괄 저장"),
+        QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
+                       "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
+                       "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n\n"
+                       "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
+            .arg(QDir::toNativeSeparators(directory)),
+        QMessageBox::Yes | QMessageBox::No, this);
+    confirm.setDefaultButton(QMessageBox::No);
 #ifdef Q_OS_WIN
-    shortcut = ChromeDnsClient::findShortcut();
-    connection = shortcut.isEmpty()
-        ? QStringLiteral("Chrome - 보안 DNS.lnk가 없어 Qt로 직접 연결합니다.\n")
-        : QStringLiteral("Chrome - 보안 DNS.lnk의 설정으로 OneJAV 임시 창을 엽니다.\n"
-                         "첫 화면을 확인한 뒤 이 프로그램으로 돌아와 검색을 시작하세요.\n");
+    if (ChromeDnsClient::findExecutable().isEmpty())
+        confirm.setInformativeText(QStringLiteral("Google Chrome을 찾지 못했습니다. 계속하면 Qt로 직접 연결합니다."));
+    else
+    {
+        auto *useChrome = new QCheckBox(QStringLiteral("Chrome 보안 DNS(Cloudflare) 사용 (해제 시 Qt 직접 연결)"));
+        useChrome->setChecked(true);
+        confirm.setCheckBox(useChrome);
+        confirm.setInformativeText(QStringLiteral("Chrome을 사용하면 임시 창이 열립니다. "
+                                                  "첫 화면을 확인한 뒤 이 프로그램으로 돌아오세요."));
+    }
 #endif
-    if (QMessageBox::question(this, QStringLiteral("OneJAV .torrent 일괄 저장"),
-            QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
-                           "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
-                           "%1저장 위치: %2\n같은 이름의 파일은 건너뜁니다.\n\n"
-                           "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
-                .arg(connection, QDir::toNativeSeparators(directory)),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+    if (confirm.exec() != QMessageBox::Yes)
         return;
 
+    const auto connection = confirm.checkBox() && confirm.checkBox()->isChecked()
+        ? OneJavDownloader::Connection::ChromeDns : OneJavDownloader::Connection::Direct;
     QString error;
-    if (!m_torrents.start(m_results, directory, error, shortcut))
+    if (!m_torrents.start(m_results, directory, error, connection))
     {
         QMessageBox::warning(this, QStringLiteral("OneJAV 다운로드 실패"), error);
         return;

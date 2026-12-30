@@ -1,77 +1,15 @@
 #include "ChromeDnsClient.h"
 
-#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QScopeGuard>
 #include <qt_windows.h>
-#include <shlobj.h>
-#include <shellapi.h>
-#include <algorithm>
 #include <string>
 
 namespace
 {
-bool readShortcut(const QString &path, QString &program, QString &profile)
-{
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(init) && init != RPC_E_CHANGED_MODE)
-        return false;
-    IShellLinkW *link = nullptr;
-    IPersistFile *file = nullptr;
-    const auto cleanup = qScopeGuard([&]()
-    {
-        if (file)
-            file->Release();
-        if (link)
-            link->Release();
-        if (SUCCEEDED(init))
-            CoUninitialize();
-    });
-    wchar_t target[MAX_PATH] = {};
-    wchar_t arguments[32768] = {};
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))
-        || FAILED(link->QueryInterface(IID_PPV_ARGS(&file)))
-        || FAILED(file->Load(QDir::toNativeSeparators(path).toStdWString().c_str(), STGM_READ))
-        || FAILED(link->GetPath(target, MAX_PATH, nullptr, 0))
-        || FAILED(link->GetArguments(arguments, 32768)))
-        return false;
-
-    // Never execute the shortcut or forward arbitrary flags from it.
-    const QString executable = QDir::fromNativeSeparators(QString::fromWCharArray(target));
-    for (const char *name : {"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"})
-    {
-        const QString root = qEnvironmentVariable(name);
-        const QString chrome = QDir(root).filePath("Google/Chrome/Application/chrome.exe");
-        if (!root.isEmpty() && executable.compare(chrome, Qt::CaseInsensitive) == 0
-            && QFileInfo(chrome).isFile())
-            program = chrome;
-    }
-    if (program.isEmpty())
-        return false;
-
-    int count = 0;
-    auto args = CommandLineToArgvW((std::wstring(L"chrome.exe ") + arguments).c_str(), &count);
-    if (!args)
-        return false;
-    const auto freeArgs = qScopeGuard([args]() { LocalFree(args); });
-    const QString prefix = QStringLiteral("--user-data-dir=");
-    for (int i = 1; i < count; ++i)
-    {
-        const QString arg = QString::fromWCharArray(args[i]);
-        if (arg.startsWith(prefix))
-        {
-            if (!profile.isEmpty())
-                return false;
-            profile = QDir::fromNativeSeparators(arg.mid(prefix.size()));
-        }
-    }
-    return QDir::isAbsolutePath(profile) && !profile.startsWith('/');
-}
-
 QUrl redirectUrl(const QUrl &url, const QJsonArray &headers)
 {
     for (const auto &entry : headers)
@@ -90,25 +28,19 @@ QUrl redirectUrl(const QUrl &url, const QJsonArray &headers)
 }
 }
 
-QString ChromeDnsClient::findShortcut()
+QString ChromeDnsClient::findExecutable()
 {
-    const auto shortcutIn = [](const QDir &dir)
+    // Only use standard Chrome installations, not the working directory or PATH.
+    for (const char *name : {"ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"})
     {
-        const QFileInfo link(dir, QStringLiteral("Chrome - 보안 DNS.lnk"));
-        return link.exists() || link.isSymLink() ? link.absoluteFilePath() : QString();
-    };
-    QDir dir(QCoreApplication::applicationDirPath());
-    const QString installed = shortcutIn(dir);
-    if (!installed.isEmpty())
-        return installed;
-    // Qt Creator nests debug/release executables inside the project build tree.
-    const QString project = QStringLiteral("YouTubeNumberExtractor.pro");
-    while (dir.cdUp())
-    {
-        if (dir.exists(project))
-            return shortcutIn(dir);
+        const QDir root(qEnvironmentVariable(name));
+        if (!root.isAbsolute())
+            continue;
+        const QFileInfo chrome(root, QStringLiteral("Google/Chrome/Application/chrome.exe"));
+        if (chrome.isFile())
+            return chrome.absoluteFilePath();
     }
-    return QDir::current().exists(project) ? shortcutIn(QDir::current()) : QString();
+    return {};
 }
 
 ChromeDnsClient::ChromeDnsClient(QObject *parent)
@@ -145,37 +77,16 @@ ChromeDnsClient::~ChromeDnsClient()
     }
 }
 
-bool ChromeDnsClient::configure(const QString &shortcut, QString &error)
+bool ChromeDnsClient::configure(QString &error)
 {
-    QString program, profile;
-    if (!readShortcut(shortcut, program, profile))
+    const QString program = findExecutable();
+    if (program.isEmpty())
     {
-        error = QStringLiteral("Chrome - 보안 DNS.lnk의 Chrome 설치 경로와 --user-data-dir 옵션을 확인하세요.");
-        return false;
-    }
-    QFile state(QDir(profile).filePath("Local State"));
-    if (!state.open(QIODevice::ReadOnly))
-    {
-        error = QStringLiteral("바로가기의 Chrome 보안 DNS 설정을 읽을 수 없습니다: %1").arg(state.errorString());
-        return false;
-    }
-    const auto dns = QJsonDocument::fromJson(state.readAll()).object()["dns_over_https"].toObject();
-    const QString templates = dns["templates"].toString().trimmed();
-    const auto providers = templates.split(' ', Qt::SkipEmptyParts);
-    const auto validProvider = [](const QString &value)
-    {
-        const QUrl provider(value);
-        return provider.isValid() && provider.scheme() == "https" && !provider.host().isEmpty();
-    };
-    if (dns["mode"].toString() != "secure" || providers.isEmpty()
-        || !std::all_of(providers.cbegin(), providers.cend(), validProvider))
-    {
-        error = QStringLiteral("바로가기의 Chrome에서 보안 DNS를 켜고 HTTPS 제공업체를 선택하세요.");
+        error = QStringLiteral("Google Chrome을 찾지 못했습니다. 이 PC의 Chrome 설치 경로를 확인하세요.");
         return false;
     }
 
-    // Only the two DNS preferences belong in the new profile, never cookies or other user state.
-    const QJsonObject settings{{"mode", "secure"}, {"templates", templates}};
+    const QJsonObject settings{{"mode", "secure"}, {"templates", "https://cloudflare-dns.com/dns-query"}};
     const QByteArray json = QJsonDocument(QJsonObject{{"dns_over_https", settings}}).toJson();
     QFile isolated(m_profile.filePath("Local State"));
     if (!m_profile.isValid() || !isolated.open(QIODevice::WriteOnly | QIODevice::NewOnly)
