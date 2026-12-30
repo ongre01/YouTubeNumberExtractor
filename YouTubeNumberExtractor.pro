@@ -9,6 +9,7 @@ SOURCES += \
     main.cpp \
     src/MainWindow.cpp \
     src/AppSettings.cpp \
+    src/OneJavDownloader.cpp \
     src/YouTubeApiClient.cpp \
     src/CommentAnalyzer.cpp \
     src/VideoUrlParser.cpp
@@ -16,6 +17,7 @@ SOURCES += \
 HEADERS += \
     src/MainWindow.h \
     src/AppSettings.h \
+    src/OneJavDownloader.h \
     src/YouTubeApiClient.h \
     src/CommentAnalyzer.h \
     src/VideoUrlParser.h \

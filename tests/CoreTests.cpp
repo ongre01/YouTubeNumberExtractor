@@ -1,11 +1,90 @@
 #include "VideoUrlParser.h"
 #include "CommentAnalyzer.h"
 #include "AppSettings.h"
+#include "OneJavDownloader.h"
 
+#include <QBuffer>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QSettings>
 #include <QTemporaryDir>
 
 #include <QtTest>
+
+namespace
+{
+VideoResult fromComment(const QString &text)
+{
+    VideoResult result;
+    result.candidates = CommentAnalyzer::extract(text, "uploader", "comment", true);
+    result.fetched = true;
+    return result;
+}
+
+class TestReply : public QNetworkReply
+{
+public:
+    TestReply(const QNetworkRequest &request, int status, const QByteArray &body, QObject *parent)
+        : QNetworkReply(parent)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+        m_body.setData(body);
+        m_body.open(QIODevice::ReadOnly);
+        setOpenMode(QIODevice::ReadOnly | QIODevice::Unbuffered);
+        QTimer::singleShot(0, this, [this]()
+        {
+            if (isFinished())
+                return;
+            emit readyRead();
+            if (!isFinished())
+            {
+                setFinished(true);
+                emit finished();
+            }
+        });
+    }
+
+    void abort() override
+    {
+        setError(OperationCanceledError, "aborted");
+        setFinished(true);
+        emit finished();
+    }
+
+    qint64 bytesAvailable() const override
+    {
+        return m_body.bytesAvailable() + QNetworkReply::bytesAvailable();
+    }
+
+protected:
+    qint64 readData(char *buffer, qint64 size) override { return m_body.read(buffer, size); }
+
+private:
+    QBuffer m_body;
+};
+
+class TestNetwork : public QNetworkAccessManager
+{
+public:
+    struct Response
+    {
+        int status;
+        QByteArray body;
+    };
+    QHash<QUrl, Response> responses;
+    QList<QUrl> requests;
+
+protected:
+    QNetworkReply *createRequest(Operation, const QNetworkRequest &request, QIODevice *) override
+    {
+        requests.append(request.url());
+        const auto response = responses.value(request.url(), {404, {}});
+        return new TestReply(request, response.status, response.body, this);
+    }
+};
+}
 
 class CoreTests : public QObject
 {
@@ -105,7 +184,123 @@ private slots:
         const auto found = CommentAnalyzer::extract("4802496\n4802496", "uploader", "c", true);
         QCOMPARE(found.size(), 1);
     }
+
+    void downloadsAllUniqueCandidates()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QFile existing(temp.filePath("87654321.torrent"));
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("original"), 8);
+        existing.close();
+
+        TestNetwork network;
+        const QUrl search("https://onejav.com/search/0012345");
+        const QUrl download("https://onejav.com/torrent/fc2ppv0012345/download/42/test.torrent");
+        network.responses[search] = {200,
+            "<a href='/torrent/fc2ppv00123456/download/1/longer.torrent'>longer</a>"
+            "<a href='/torrent/other/download/0012345/0012345.torrent'>wrong ID</a>"
+            "<a href='https://onejav.com.example/torrent/0012345/download/2/other.torrent'>offsite</a>"
+            "<a class='button' href=\"/torrent/fc2ppv0012345/download/42/test.torrent\">download</a>"
+            "<a href='https://onejav.com/torrent/fc2ppv0012345/download/42/test.torrent'>duplicate</a>"};
+        const QByteArray torrent = QByteArray("d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:")
+                                   + QByteArray(20, '\0') + "ee";
+        network.responses[download] = {200, torrent};
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        const VideoResult noCandidates = fromComment("no numbers");
+        QString error;
+        QVERIFY(!downloader.start({noCandidates}, temp.path(), error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY2(downloader.start({noCandidates, fromComment("87654321\n0012345_"),
+                                   fromComment("87654321\n0012345")}, temp.path(), error), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 6000);
+        QCOMPARE(network.requests, QList<QUrl>({search, download}));
+        QCOMPARE(finished.first().at(0).toInt(), 1);
+        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QFile saved(temp.filePath("0012345.torrent"));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), torrent);
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), QByteArray("original"));
+    }
+
+    void selectsAcrossPagesAndRejectsInvalidDownloads()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        const QUrl first("https://onejav.com/search/12345678");
+        const QUrl second("https://onejav.com/search/12345678?page=2");
+        const QUrl chosen("https://onejav.com/torrent/fc2-ppv-12345678/download/2/b.torrent");
+        const QUrl next("https://onejav.com/search/7654321");
+        network.responses[first] = {200,
+            "<a href='/torrent/12345678/download/1/a.torrent'>a</a>"
+            "<a href='?page=2'>next</a>"};
+        network.responses[second] = {200, "<a href='/torrent/fc2-ppv-12345678/download/2/b.torrent'>b</a>"};
+        network.responses[chosen] = {200, "<html>Access denied</html>"};
+        network.responses[next] = {200, "<a href='/torrent/17654321/download/3/c.torrent'>not exact</a>"};
+
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        connect(&downloader, &OneJavDownloader::selectionRequired, this,
+                [&downloader](const QString &number, const QStringList &choices)
+        {
+            QCOMPARE(number, QString("12345678"));
+            QCOMPARE(choices.size(), 2);
+            downloader.choose(1);
+        });
+        QString error;
+        QVERIFY2(downloader.start({fromComment("12345678\n7654321")}, temp.path(), error),
+                 qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(network.requests, QList<QUrl>({first, second, chosen, next}));
+        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QCOMPARE(finished.first().at(2).toInt(), 1);
+        QVERIFY(QDir(temp.path()).isEmpty());
+    }
+
+    void rejectsTruncatedMetadataAndStopsAtRateLimit()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        const QUrl first("https://onejav.com/search/1234567");
+        const QUrl download("https://onejav.com/torrent/1234567/download/1/test.torrent");
+        const QUrl limited("https://onejav.com/search/2222222");
+        network.responses[first] = {200, "<a href='/torrent/1234567/download/1/test.torrent'>a</a>"};
+        network.responses[download] = {200, "d4:infod4:name1:x12:piece lengthi1e6:pieces20:shortee"};
+        network.responses[limited] = {429, {}};
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("1234567"), fromComment("2222222\n3333333")},
+                                  temp.path(), error), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 8000);
+        QCOMPARE(network.requests, QList<QUrl>({first, download, limited}));
+        QCOMPARE(finished.first().at(2).toInt(), 2);
+        QVERIFY(finished.first().at(3).toBool());
+        QVERIFY(QDir(temp.path()).isEmpty());
+    }
+
+    void cancelsOneJavBatchDuringRequest()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        connect(&downloader, &OneJavDownloader::progress, &downloader, &OneJavDownloader::cancel);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("1234567"), fromComment("9876543")}, temp.path(), error),
+                 qPrintable(error));
+        QTRY_COMPARE(finished.size(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QVERIFY(!downloader.busy());
+        QCOMPARE(network.requests.size(), 1);
+        QVERIFY(QDir(temp.path()).isEmpty());
+    }
 };
 
-QTEST_APPLESS_MAIN(CoreTests)
+QTEST_GUILESS_MAIN(CoreTests)
 #include "CoreTests.moc"

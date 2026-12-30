@@ -10,6 +10,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFileDialog>
 #include <QGroupBox>
 #include <QHeaderView>
@@ -29,11 +30,13 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTableWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <algorithm>
 
 namespace
 {
@@ -73,6 +76,7 @@ QString sampleUrls()
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , m_api(this)
+    , m_torrents(m_oneJavNetwork, this)
 {
     buildUi();
     connect(&m_api, &YouTubeApiClient::progress, this, [this](const QString &description)
@@ -86,6 +90,7 @@ MainWindow::MainWindow(QWidget *parent)
         m_apiKeyEdit->setReadOnly(false);
         m_testKeyButton->setEnabled(true);
         m_startButton->setEnabled(true);
+        updateTorrentButton();
         const QString summary = (success ? QStringLiteral("API 키 테스트 성공: ")
                                          : QStringLiteral("API 키 테스트 실패: ")) + message;
         m_progressText->setText(summary);
@@ -97,7 +102,37 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_api, &YouTubeApiClient::cancelled, this, [this]()
     {
         m_startButton->setEnabled(true);
+        updateTorrentButton();
         m_progressText->setText(QStringLiteral("조회가 중단되었습니다."));
+    });
+    connect(&m_torrents, &OneJavDownloader::progress, this,
+            [this](int done, int total, const QString &description)
+    {
+        m_progressBar->setRange(0, total);
+        m_progressBar->setValue(done);
+        m_progressText->setText(description);
+    });
+    connect(&m_torrents, &OneJavDownloader::selectionRequired, this,
+            [this](const QString &number, const QStringList &choices)
+    {
+        bool ok = false;
+        const QString selected = QInputDialog::getItem(this, QStringLiteral("OneJAV 검색 결과"),
+            QStringLiteral("%1과 일치하는 파일을 선택하세요. 취소하면 이 품번만 건너뜁니다.").arg(number),
+            choices, 0, false, &ok);
+        m_torrents.choose(ok ? choices.indexOf(selected) : -1);
+    });
+    connect(&m_torrents, &OneJavDownloader::finished, this,
+            [this](int saved, int skipped, int failed, bool cancelled, const QStringList &details)
+    {
+        setRunning(false);
+        const QString summary = QStringLiteral("OneJAV %1: 저장 %2건 / 건너뜀 %3건 / 실패 %4건")
+            .arg(cancelled ? QStringLiteral("중단") : QStringLiteral("완료"))
+            .arg(saved).arg(skipped).arg(failed);
+        m_progressText->setText(summary);
+        QMessageBox report(failed ? QMessageBox::Warning : QMessageBox::Information,
+                           QStringLiteral("OneJAV 다운로드"), summary, QMessageBox::Ok, this);
+        report.setDetailedText(details.join('\n'));
+        report.exec();
     });
     loadSettings();
 }
@@ -141,7 +176,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("YouTube 품번 추출기 - 후보 조회 / 고정 댓글 수동 확인"));
+    setWindowTitle(QStringLiteral("YouTube 품번 후보 추출기"));
     resize(1150, 780);
     setMinimumSize(850, 600);
 
@@ -190,7 +225,9 @@ void MainWindow::buildUi()
     m_cancelButton->setEnabled(false);
     auto *videoButton = new QPushButton(QStringLiteral("선택 영상 열기"));
     auto *commentButton = new QPushButton(QStringLiteral("후보 댓글 열기"));
-    auto *verifyButton = new QPushButton(QStringLiteral("선택 품번 확정"));
+    m_torrentButton = new QPushButton(QStringLiteral("OneJAV .torrent 일괄 저장"));
+    m_torrentButton->setToolTip(QStringLiteral("모든 영상의 품번 후보를 중복 없이 OneJAV에서 검색합니다."));
+    m_torrentButton->setEnabled(false);
     auto *copyButton = new QPushButton(QStringLiteral("결과 복사"));
     auto *csvButton = new QPushButton(QStringLiteral("CSV 저장"));
 
@@ -199,7 +236,7 @@ void MainWindow::buildUi()
     actionLayout->addStretch();
     actionLayout->addWidget(videoButton);
     actionLayout->addWidget(commentButton);
-    actionLayout->addWidget(verifyButton);
+    actionLayout->addWidget(m_torrentButton);
     actionLayout->addWidget(copyButton);
     actionLayout->addWidget(csvButton);
     layout->addLayout(actionLayout);
@@ -239,16 +276,16 @@ void MainWindow::buildUi()
 
     auto *footnote = new QLabel(QStringLiteral(
         "주의: 공식 YouTube API는 '고정 댓글' 여부를 제공하지 않습니다. "
-        "영상 업로더의 댓글도 자동으로 확정하지 않으며, 원본을 확인한 후 확정하세요."));
+        "표에는 대표 후보만 표시되지만 OneJAV 일괄 저장에는 각 영상의 모든 후보가 포함됩니다."));
     footnote->setWordWrap(true);
     layout->addWidget(footnote);
 
     connect(m_testKeyButton, &QPushButton::clicked, this, &MainWindow::testApiKey);
     connect(m_startButton, &QPushButton::clicked, this, &MainWindow::startExtraction);
-    connect(m_cancelButton, &QPushButton::clicked, this, &MainWindow::cancelExtraction);
+    connect(m_cancelButton, &QPushButton::clicked, this, &MainWindow::cancelOperation);
     connect(videoButton, &QPushButton::clicked, this, &MainWindow::openSelectedVideo);
     connect(commentButton, &QPushButton::clicked, this, &MainWindow::openSelectedComment);
-    connect(verifyButton, &QPushButton::clicked, this, &MainWindow::verifySelected);
+    connect(m_torrentButton, &QPushButton::clicked, this, &MainWindow::downloadTorrents);
     connect(copyButton, &QPushButton::clicked, this, &MainWindow::copyResults);
     connect(csvButton, &QPushButton::clicked, this, &MainWindow::exportCsv);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &MainWindow::showSelectedDetails);
@@ -290,6 +327,7 @@ void MainWindow::testApiKey()
     m_apiKeyEdit->setReadOnly(true);
     m_testKeyButton->setEnabled(false);
     m_startButton->setEnabled(false);
+    m_torrentButton->setEnabled(false);
     m_progressText->setText(QStringLiteral("videos.list API 키 테스트 중..."));
     m_api.testApiKey();
 }
@@ -300,6 +338,7 @@ void MainWindow::setRunning(bool running)
     m_startButton->setEnabled(!running && !m_api.busy());
     m_cancelButton->setEnabled(running);
     m_testKeyButton->setEnabled(!running && !m_api.busy());
+    updateTorrentButton();
     m_urlEdit->setReadOnly(running);
     m_apiKeyEdit->setReadOnly(running);
     m_pagesSpin->setEnabled(!running);
@@ -324,6 +363,7 @@ void MainWindow::startExtraction()
 
     const QStringList lines = m_urlEdit->toPlainText().split(QRegularExpression("[\\r\\n]+"));
     m_results.clear();
+    updateTorrentButton();
     m_pendingRows.clear();
     m_currentRow = -1;
     m_doneCount = 0;
@@ -376,7 +416,7 @@ void MainWindow::processNext()
     {
         setRunning(false);
         m_startButton->setEnabled(true);
-        m_progressText->setText(QStringLiteral("조회 완료. 후보를 선택해 고정 댓글을 확인하세요."));
+        m_progressText->setText(QStringLiteral("조회 완료. 행을 선택하면 해당 영상의 모든 품번 후보를 볼 수 있습니다."));
         updateProgress();
         return;
     }
@@ -399,8 +439,13 @@ void MainWindow::onVideoFinished(const VideoResult &result)
     processNext();
 }
 
-void MainWindow::cancelExtraction()
+void MainWindow::cancelOperation()
 {
+    if (m_torrents.busy())
+    {
+        m_torrents.cancel();
+        return;
+    }
     if (!m_running)
         return;
     const int activeRow = m_currentRow;
@@ -431,26 +476,20 @@ int MainWindow::selectedIndex() const
 
 QString MainWindow::bestCode(const VideoResult &result) const
 {
-    if (result.isConfirmed())
-        return result.confirmedCode;
     return result.candidates.isEmpty() ? QString() : result.candidates.first().code;
 }
 
 QString MainWindow::statusOf(const VideoResult &result) const
 {
-    if (result.isConfirmed())
-        return QStringLiteral("확정 (사용자 확인)");
     if (result.cancelled)
         return QStringLiteral("중단됨");
     if (!result.error.isEmpty())
         return QStringLiteral("오류: ") + result.error;
     if (result.fetched)
     {
-        if (result.candidates.isEmpty())
-            return result.pagesLimited ? QStringLiteral("후보 없음 (일부 조회)")
-                                       : QStringLiteral("후보 없음");
-        return result.pagesLimited ? QStringLiteral("검토 필요 (일부 조회)")
-                                   : QStringLiteral("검토 필요");
+        const QString count = result.candidates.isEmpty() ? QStringLiteral("후보 없음")
+            : QStringLiteral("후보 %1건").arg(result.candidates.size());
+        return result.pagesLimited ? count + QStringLiteral(" (일부 조회)") : count;
     }
     return QStringLiteral("조회 대기/진행");
 }
@@ -505,12 +544,9 @@ void MainWindow::showSelectedDetails()
           << QStringLiteral("스캔: %1개 댓글 / %2페이지%3")
                  .arg(result.commentsScanned).arg(result.pagesScanned)
                  .arg(result.pagesLimited ? QStringLiteral(" (조회 제한으로 일부만 분석)") : QString());
-    if (result.isConfirmed())
-        lines << QStringLiteral("확정 품번: %1 [%2]").arg(result.confirmedCode,
-                                                    result.confirmationSource);
     if (!result.error.isEmpty())
         lines << QStringLiteral("오류: %1").arg(result.error);
-    lines << QStringLiteral("\n품번 후보: %1건 (자동 확정 아님)").arg(result.candidates.size());
+    lines << QStringLiteral("\n품번 후보: %1건").arg(result.candidates.size());
 
     for (int i = 0; i < result.candidates.size(); ++i)
     {
@@ -536,8 +572,8 @@ void MainWindow::openSelectedComment()
     if (row < 0 || m_results[row].videoId.isEmpty())
         return;
     const VideoResult &result = m_results.at(row);
-    QString id = result.isConfirmed() ? result.confirmedCommentId : QString();
-    if (id.isEmpty() && !result.candidates.isEmpty())
+    QString id;
+    if (!result.candidates.isEmpty())
     {
         QStringList names;
         for (int i = 0; i < result.candidates.size(); ++i)
@@ -554,62 +590,38 @@ void MainWindow::openSelectedComment()
     QDesktopServices::openUrl(QUrl(VideoUrlParser::commentUrl(result.videoId, id)));
 }
 
-void MainWindow::verifySelected()
+void MainWindow::updateTorrentButton()
 {
-    const int row = selectedIndex();
-    if (row < 0 || m_results[row].videoId.isEmpty())
-        return;
-    VideoResult &result = m_results[row];
+    m_torrentButton->setEnabled(!m_running && !m_api.busy()
+        && std::any_of(m_results.cbegin(), m_results.cend(),
+                       [](const VideoResult &result) { return !result.candidates.isEmpty(); }));
+}
 
-    QStringList choices;
-    for (int i = 0; i < result.candidates.size(); ++i)
-        choices << QStringLiteral("[%1] %2").arg(i + 1).arg(candidateLabel(result.candidates[i]));
-    choices << QStringLiteral("직접 입력 (API에서 후보를 찾지 못한 경우)");
-
-    bool ok = false;
-    const QString selected = QInputDialog::getItem(this, QStringLiteral("품번 선택"),
-        QStringLiteral("유튜브 원본의 고정 댓글과 대조할 품번을 선택하세요."),
-        choices, 0, false, &ok);
-    if (!ok)
-        return;
-
-    const int index = choices.indexOf(selected);
-    QString code;
-    QString commentId;
-    QString source;
-    if (index < 0 || index == result.candidates.size())
+void MainWindow::downloadTorrents()
+{
+    const QString directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (directory.isEmpty())
     {
-        code = QInputDialog::getText(this, QStringLiteral("품번 직접 입력"),
-            QStringLiteral("7~8자리 숫자, 끝의 _ 허용:"), QLineEdit::Normal, QString(), &ok).trimmed();
-        if (!ok)
-            return;
-        static const QRegularExpression regex("^[0-9]{7,8}_?$");
-        if (!regex.match(code).hasMatch())
-        {
-            QMessageBox::warning(this, QStringLiteral("형식 오류"),
-                                 QStringLiteral("품번은 숫자 7~8자리, 끝의 _만 허용합니다."));
-            return;
-        }
-        source = QStringLiteral("수동 입력");
+        QMessageBox::warning(this, QStringLiteral("저장 실패"),
+                             QStringLiteral("시스템 다운로드 폴더를 찾지 못했습니다."));
+        return;
     }
-    else
-    {
-        const NumberCandidate &candidate = result.candidates[index];
-        code = candidate.code;
-        commentId = candidate.commentId;
-        source = QStringLiteral("API 댓글 후보");
-    }
-
-    if (QMessageBox::question(this, QStringLiteral("사용자 확인"),
-            QStringLiteral("유튜브 원본의 고정 댓글을 직접 확인하셨습니까?\n\n"
-                           "품번: %1\n\n확정하면 사용자 확인으로 기록됩니다.").arg(code),
+    if (QMessageBox::question(this, QStringLiteral("OneJAV .torrent 일괄 저장"),
+            QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
+                           "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
+                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n\n"
+                           "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
+                .arg(QDir::toNativeSeparators(directory)),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    result.confirmedCode = code;
-    result.confirmedCommentId = commentId;
-    result.confirmationSource = source;
-    refreshRow(row);
+    QString error;
+    if (!m_torrents.start(m_results, directory, error))
+    {
+        QMessageBox::warning(this, QStringLiteral("OneJAV 다운로드 실패"), error);
+        return;
+    }
+    setRunning(true);
 }
 
 void MainWindow::copyResults()
@@ -621,7 +633,7 @@ void MainWindow::copyResults()
     for (const VideoResult &result : m_results)
         lines << QStringLiteral("%1\t%2\t%3").arg(result.videoId, bestCode(result), statusOf(result));
     QApplication::clipboard()->setText(lines.join('\n'));
-    statusBar()->showMessage(QStringLiteral("영상 ID / 품번 / 확인 상태가 클립보드에 복사되었습니다."), 5000);
+    statusBar()->showMessage(QStringLiteral("영상 ID / 대표 품번 후보 / 조회 상태가 클립보드에 복사되었습니다."), 5000);
 }
 
 void MainWindow::exportCsv()
@@ -647,11 +659,9 @@ void MainWindow::exportCsv()
         const QStringList cells{
             QString::number(i + 1), VideoUrlParser::videoUrl(result.videoId), result.title,
             result.videoId, bestCode(result), statusOf(result),
-            result.isConfirmed() ? result.confirmationSource
-                                 : (result.candidates.isEmpty() ? QString() :
-                                   (result.candidates.first().isChannelOwner
-                                        ? QStringLiteral("업로더 댓글 후보")
-                                        : QStringLiteral("일반 댓글 후보"))),
+            result.candidates.isEmpty() ? QString() :
+                (result.candidates.first().isChannelOwner ? QStringLiteral("업로더 댓글 후보")
+                                                          : QStringLiteral("일반 댓글 후보")),
             QString::number(result.commentsScanned), QString::number(result.pagesScanned),
             result.pagesLimited ? QStringLiteral("예") : QStringLiteral("아니요"),
             result.error

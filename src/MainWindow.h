@@ -1,9 +1,11 @@
 #pragma once
 
 #include "Models.h"
+#include "OneJavDownloader.h"
 #include "YouTubeApiClient.h"
 
 #include <QMainWindow>
+#include <QNetworkAccessManager>
 
 class QCloseEvent;
 #include <QQueue>
@@ -31,10 +33,10 @@ private slots:
     void startExtraction();
     void testApiKey();
     void updateKeyDiagnostics();
-    void cancelExtraction();
+    void cancelOperation();
     void onVideoFinished(const VideoResult &result);
     void showSelectedDetails();
-    void verifySelected();
+    void downloadTorrents();
     void openSelectedVideo();
     void openSelectedComment();
     void copyResults();
@@ -45,6 +47,7 @@ private:
     void loadSettings();
     void saveSettings();
     void setRunning(bool running);
+    void updateTorrentButton();
     void processNext();
     void refreshRow(int index);
     void updateProgress();
@@ -53,6 +56,8 @@ private:
     QString bestCode(const VideoResult &result) const;
 
     YouTubeApiClient m_api;
+    QNetworkAccessManager m_oneJavNetwork;
+    OneJavDownloader m_torrents;
     QPlainTextEdit *m_urlEdit = nullptr;
     QLineEdit *m_apiKeyEdit = nullptr;
     QLabel *m_keyDiagnostics = nullptr;
@@ -64,6 +69,7 @@ private:
     QProgressBar *m_progressBar = nullptr;
     QPushButton *m_startButton = nullptr;
     QPushButton *m_cancelButton = nullptr;
+    QPushButton *m_torrentButton = nullptr;
 
     QVector<VideoResult> m_results;
     QQueue<int> m_pendingRows;

@@ -31,10 +31,4 @@ struct VideoResult
     bool pagesLimited = false;
     bool fetched = false;
     bool cancelled = false;
-
-    QString confirmedCode;
-    QString confirmedCommentId;
-    QString confirmationSource; // "API 후보" or "수동 입력"
-
-    bool isConfirmed() const { return !confirmedCode.isEmpty(); }
 };
