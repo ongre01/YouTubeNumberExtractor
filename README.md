@@ -56,6 +56,16 @@ nmake
 
 Qt Windows 패키지는 `qmake.exe`로 설치되는 경우가 있으므로 해당 Qt Kit의 qmake 경로를 직접 사용해도 됩니다. MSVC 빌드에는 해당 버전 Visual Studio Build Tools가 필요합니다. **실행 EXE 배포 시** 빌드한 Qt 버전의 `windeployqt.exe`로 Qt DLL 등을 배포해야 합니다.
 
+## Windows용 Chrome 보안 DNS 실행 스크립트
+
+Google Chrome이 설치된 Windows 10/11 PC에 [Chrome - 보안 DNS.cmd](<./Chrome - 보안 DNS.cmd>) **한 파일만** 복사해 더블 클릭하세요. Windows 기본 제공 PowerShell을 사용하며, 기존 바로가기(`.lnk`), Qt 앱, 관리자 권한은 필요하지 않습니다.
+
+- Chrome 설치 위치를 자동으로 찾고, `%LOCALAPPDATA%\Google\Chrome\User Data - Secure DNS` 전용 프로필로 `https://onejav.com/`을 새 창에 엽니다. 기존 바로가기의 전용 프로필이 있으면 그대로 사용합니다.
+- 실행 시 전용 프로필의 `Local State`에서 보안 DNS를 확인하고, 설정이 없거나 다르면 **Cloudflare (1.1.1.1)**의 DNS over HTTPS 전용 모드(`secure`)로 설정합니다. 일반 Chrome 프로필이나 Windows DNS 설정은 변경하지 않습니다.
+- 설정을 바꿔야 하는데 전용 Chrome이 실행 중이면 전용 창을 모두 닫고 다시 실행하세요. 설정이 이미 맞으면 창을 닫을 필요가 없습니다.
+
+전용 창에서 `chrome://settings/security` → **보안 DNS 사용**으로 적용 상태를 확인할 수 있습니다. 조직 정책이나 자녀 보호 설정으로 보안 DNS가 제한될 수 있으며, Cloudflare에 연결할 수 없으면 일반 DNS로 전환하지 않아 사이트가 열리지 않을 수 있습니다.
+
 ## OneJAV .torrent 일괄 저장
 
 1. 조회가 끝나고 품번 후보가 하나 이상 있으면 `OneJAV .torrent 일괄 저장` 버튼이 활성화됩니다. 행을 선택할 필요는 없습니다.
