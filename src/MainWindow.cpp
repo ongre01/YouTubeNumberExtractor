@@ -5,13 +5,13 @@
 #include "VideoUrlParser.h"
 
 #include <QApplication>
-#include <QCheckBox>
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QGroupBox>
@@ -24,6 +24,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QStringList>
 #include <QAbstractItemView>
 #include <QRegularExpression>
@@ -124,6 +125,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_torrents, &OneJavDownloader::selectionRequired, this,
             [this](const QString &number, const QStringList &choices)
     {
+        raise(); // The browser window may be in front.
+        activateWindow();
         bool ok = false;
         const QString selected = QInputDialog::getItem(this, QStringLiteral("OneJAV 검색 결과"),
             QStringLiteral("%1과 일치하는 파일을 선택하세요. 취소하면 이 품번만 건너뜁니다.").arg(number),
@@ -693,40 +696,90 @@ void MainWindow::downloadTorrents()
                              QStringLiteral("시스템 다운로드 폴더를 찾지 못했습니다."));
         return;
     }
-    QMessageBox confirm(QMessageBox::Question, QStringLiteral("OneJAV .torrent 일괄 저장"),
-        QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
-                       "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
-                       "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n\n"
-                       "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
-            .arg(QDir::toNativeSeparators(directory)),
-        QMessageBox::Yes | QMessageBox::No, this);
-    confirm.setDefaultButton(QMessageBox::No);
-    QCheckBox *manual = nullptr;
-#ifdef Q_OS_WIN
-    if (!ChromeWindow::findExecutable().isEmpty())
-    {
-        manual = new QCheckBox(QStringLiteral("Chrome 반자동 방식 (Download는 직접 누름)"));
-        manual->setChecked(true);
-        confirm.setCheckBox(manual);
-        confirm.setInformativeText(QStringLiteral(
-            "품번별 검색 결과를 임시 프로필의 Chrome(보안 DNS)으로 엽니다. Download를 누르면 앱이 파일을 "
-            "확인해 저장하고 다음 품번을 엽니다.\n"
-            "이 Chrome 창은 작업이 끝나면 닫고 지우므로 다른 파일은 받지 마세요.\n"
-            "체크를 해제하면 Qt 자동 방식을 사용합니다. "
-            "사이트의 접속 확인 때문에 실패할 수 있습니다."));
-    }
-#endif
-    if (confirm.exec() != QMessageBox::Yes)
+    DownloadMethod method = DownloadMethod::Network;
+    if (!askDownloadMethod(directory, method))
         return;
 
+    PageLoader *loader = nullptr;
+#ifdef ONEJAV_WEBENGINE
+    if (method == DownloadMethod::Browser)
+        loader = &m_browser;
+#endif
+    ChromeWindow *chrome = method == DownloadMethod::Chrome ? &m_chrome : nullptr;
     QString error;
-    ChromeWindow *chrome = manual && manual->isChecked() ? &m_chrome : nullptr;
-    if (!m_torrents.start(m_results, directory, error, chrome))
+    if (!m_torrents.start(m_results, directory, error, chrome, loader))
     {
         QMessageBox::warning(this, QStringLiteral("OneJAV 다운로드 실패"), error);
         return;
     }
     setRunning(true);
+}
+
+bool MainWindow::askDownloadMethod(const QString &directory, DownloadMethod &method)
+{
+    struct Choice
+    {
+        DownloadMethod method;
+        QString name;
+        QString description;
+    };
+    QList<Choice> choices; // the first one is preselected
+#ifdef ONEJAV_WEBENGINE
+    choices << Choice{DownloadMethod::Browser, QStringLiteral("내장 브라우저 (자동 저장)"),
+        QStringLiteral("앱의 브라우저 창(보안 DNS)에서 검색해, 일치하는 링크가 하나면 바로 저장합니다. "
+                       "사람 확인 화면이 나오면 직접 통과해 주세요. 창을 닫으면 작업을 중단합니다.")};
+#endif
+#ifdef Q_OS_WIN
+    if (!ChromeWindow::findExecutable().isEmpty())
+        choices << Choice{DownloadMethod::Chrome, QStringLiteral("Chrome 반자동 (Download는 직접 누름)"),
+            QStringLiteral("임시 프로필의 Chrome(보안 DNS)으로 검색 결과를 엽니다. Download를 누르면 앱이 "
+                           "파일을 확인해 저장하고 다음 품번을 엽니다. 이 Chrome 창은 작업이 끝나면 닫고 "
+                           "지우므로 다른 파일은 받지 마세요.")};
+#endif
+    choices << Choice{DownloadMethod::Network, QStringLiteral("Qt 자동 (창 없음)"),
+        QStringLiteral("앱이 직접 요청합니다. 사이트의 접속 확인 때문에 실패할 수 있습니다.")};
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("OneJAV .torrent 일괄 저장"));
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setSizeConstraint(QLayout::SetFixedSize);
+    const auto addText = [&](const QString &text, int indent)
+    {
+        auto *label = new QLabel(text);
+        label->setTextFormat(Qt::PlainText); // Holds a folder name.
+        label->setWordWrap(true);
+        label->setIndent(indent);
+        label->setFixedWidth(460);
+        layout->addWidget(label);
+    };
+    addText(QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
+                           "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
+                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.")
+                .arg(QDir::toNativeSeparators(directory)), 0);
+    QList<QRadioButton *> buttons;
+    for (const Choice &choice : std::as_const(choices))
+    {
+        buttons << new QRadioButton(choice.name);
+        layout->addWidget(buttons.last());
+        addText(choice.description, 20);
+    }
+    buttons.first()->setChecked(true);
+    addText(QStringLiteral("다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?"), 0);
+    auto *box = new QDialogButtonBox(QDialogButtonBox::Yes | QDialogButtonBox::No);
+    connect(box, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(box, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(box);
+    // Enter must not start a batch by accident.
+    box->button(QDialogButtonBox::Yes)->setAutoDefault(false);
+    box->button(QDialogButtonBox::No)->setDefault(true);
+    if (dialog.exec() != QDialog::Accepted)
+        return false;
+    for (int i = 0; i < buttons.size(); ++i)
+    {
+        if (buttons.at(i)->isChecked())
+            method = choices.at(i).method;
+    }
+    return true;
 }
 
 void MainWindow::copyResults()

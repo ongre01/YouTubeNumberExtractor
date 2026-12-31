@@ -146,6 +146,74 @@ protected:
     }
 };
 
+// Stands in for the built-in browser: answers come from a table, a moment later.
+class FakeLoader : public PageLoader
+{
+public:
+    QHash<QUrl, PageResult> answers;
+    QList<QUrl> pages;
+    QList<QUrl> files;
+    QStringList statuses;
+    bool silent = false; // never answers, like a page the user has to act on
+    int closeCount = 0;
+    std::function<void(const QUrl &)> onLoadFile;
+
+    void answer(const QString &url, const QByteArray &body) { answers[QUrl(url)].body = body; }
+
+    void refuse(const QString &url, Failure failure, const QString &error, bool stopBatch = false)
+    {
+        PageResult &result = answers[QUrl(url)];
+        result.failure = failure;
+        result.error = error;
+        result.stopBatch = stopBatch;
+    }
+
+    void loadPage(const QUrl &url) override
+    {
+        pages << url;
+        reply(url);
+    }
+
+    void loadFile(const QUrl &url) override
+    {
+        files << url;
+        if (onLoadFile)
+            onLoadFile(url);
+        reply(url);
+    }
+
+    void setStatus(const QString &text) override { statuses << text; }
+    void abort() override { ++m_generation; }
+
+    void close() override
+    {
+        abort();
+        ++closeCount;
+    }
+
+private:
+    void reply(const QUrl &url)
+    {
+        emit logLine(QStringLiteral("이동: %1").arg(url.toString()));
+        if (silent)
+            return;
+        PageResult result = answers.value(url);
+        if (!answers.contains(url))
+        {
+            result.failure = Failure::PageFormat;
+            result.error = QStringLiteral("요청 실패 (HTTP 404)");
+        }
+        result.url = url;
+        QTimer::singleShot(0, this, [this, result, generation = m_generation]()
+        {
+            if (generation == m_generation)
+                emit finished(result);
+        });
+    }
+
+    int m_generation = 0;
+};
+
 QByteArray readFile(const QString &path)
 {
     QFile file(path);
@@ -572,6 +640,158 @@ private slots:
         QVERIFY(paths.contains("/search/1234567") && paths.contains("/search/7654321"));
         QVERIFY(!profile.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(profile), 20000);
+    }
+
+    void builtInBrowserSavesWhatItReads()
+    {
+        QTemporaryDir temp;
+        QTemporaryDir logs;
+        QVERIFY(temp.isValid() && logs.isValid());
+        const QString one = "https://onejav.com/search/0012345";
+        const QString none = "https://onejav.com/search/7654321";
+        const QString two = "https://onejav.com/search/12345678";
+        const QString file = "https://onejav.com/torrent/fc2ppv0012345/download/42/test.torrent";
+        const QString chosen = "https://onejav.com/torrent/12345678/download/2/b.torrent";
+        FakeLoader loader;
+        loader.answer(one, "<a href='/torrent/fc2ppv0012345/download/42/test.torrent'>Download</a>");
+        loader.answer(file, torrentNamed("0012345"));
+        loader.answer(none, "<a href='/torrent/17654321/download/3/c.torrent'>not exact</a>");
+        loader.answer(two, "<a href='/torrent/12345678/download/1/a.torrent'>a</a>"
+                           "<a href='/torrent/12345678/download/2/b.torrent'>b</a>");
+        loader.answer(chosen, torrentNamed("12345678"));
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        downloader.setLogDirectory(logs.path());
+        connect(&downloader, &OneJavDownloader::selectionRequired, &downloader,
+                [&downloader](const QString &, const QStringList &choices)
+        {
+            QCOMPARE(choices.size(), 2);
+            downloader.choose(1);
+        });
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("0012345\n7654321\n12345678")}, temp.path(), error,
+                                  nullptr, &loader), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 20000);
+        QCOMPARE(loader.pages, QList<QUrl>({QUrl(one), QUrl(none), QUrl(two)}));
+        QCOMPARE(loader.files, QList<QUrl>({QUrl(file), QUrl(chosen)}));
+        QCOMPARE(finished.first().at(0).toInt(), 2);
+        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QCOMPARE(finished.first().at(2).toInt(), 0);
+        QCOMPARE(readFile(temp.filePath("0012345.torrent")), torrentNamed("0012345"));
+        QCOMPARE(readFile(temp.filePath("12345678.torrent")), torrentNamed("12345678"));
+        QCOMPARE(loader.closeCount, 1);
+        QCOMPARE(network.requests.size(), 0);
+        QVERIFY(loader.statuses.join('\n').contains(QStringLiteral("OneJAV 2/3 · 7654321")));
+        const QString text = QString::fromUtf8(readFile(downloader.logPath()));
+        for (const auto &expected : {QStringLiteral("방식 내장 브라우저"), QStringLiteral("이동: ") + one,
+                                     QStringLiteral("[0012345] 검색 중 (1페이지)"),
+                                     QStringLiteral("다운로드 링크 1개, 품번 일치 누적 1개"),
+                                     QStringLiteral("작업 완료")})
+            QVERIFY2(text.contains(expected), qPrintable(expected));
+        QVERIFY(!text.contains(QStringLiteral("실패 분류")));
+    }
+
+    void builtInBrowserCountsWhyItemsFailed()
+    {
+        QTemporaryDir temp;
+        QTemporaryDir logs;
+        QVERIFY(temp.isValid() && logs.isValid());
+        const QString search = "https://onejav.com/search/";
+        const QString torrent = "https://onejav.com/torrent/";
+        FakeLoader loader;
+        loader.refuse(search + "1111111", Failure::Connection,
+                      QStringLiteral("연결 실패: net::ERR_CONNECTION_RESET"));
+        loader.refuse(search + "2222222", Failure::Blocked, QStringLiteral("요청 실패 (HTTP 403)"));
+        loader.answer(search + "3333333", "<a href='/torrent/3333333/download/1/a.torrent'>a</a>");
+        loader.answer(torrent + "3333333/download/1/a.torrent", "<html>denied</html>");
+        loader.answer(search + "4444444", "<html></html>");
+        loader.answer(search + "5555555", "<a href='/torrent/5555555/download/1/a.torrent'>a</a>");
+        loader.answer(torrent + "5555555/download/1/a.torrent", torrentNamed("5555555"));
+        // The folder disappears while the last file is on its way.
+        loader.onLoadFile = [&temp](const QUrl &url)
+        {
+            if (url.path().startsWith("/torrent/5555555"))
+                QDir(temp.path()).removeRecursively();
+        };
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        downloader.setLogDirectory(logs.path());
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1111111\n2222222\n3333333\n4444444\n5555555")},
+                                 temp.path(), error, nullptr, &loader));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 30000);
+        QCOMPARE(finished.first().at(2).toInt(), 5);
+        QVERIFY(!finished.first().at(3).toBool());
+        const QString text = QString::fromUtf8(readFile(downloader.logPath()));
+        for (const auto &expected : {
+                 QStringLiteral("1111111: 연결 실패: net::ERR_CONNECTION_RESET [연결 실패]"),
+                 QStringLiteral("2222222: 요청 실패 (HTTP 403) [사이트 차단]"),
+                 QStringLiteral("3333333: 유효한 .torrent 응답이 아님 [다운로드 실패]"),
+                 QStringLiteral("[페이지 형식 변경]"), QStringLiteral("[저장 실패]"),
+                 QStringLiteral("실패 분류: 연결 실패 1건, 사이트 차단 1건, 페이지 형식 변경 1건, "
+                                "다운로드 실패 1건, 저장 실패 1건")})
+            QVERIFY2(text.contains(expected), qPrintable(expected + '\n' + text));
+    }
+
+    void builtInBrowserStopsTheBatch_data()
+    {
+        QTest::addColumn<int>("failure");
+        QTest::addColumn<QString>("name");
+        QTest::newRow("rate limit") << int(Failure::RateLimit) << QStringLiteral("[요청 제한]");
+        QTest::newRow("check repeats") << int(Failure::Challenge) << QStringLiteral("[접속 확인 반복]");
+    }
+
+    void builtInBrowserStopsTheBatch()
+    {
+        QFETCH(int, failure);
+        QFETCH(QString, name);
+        QTemporaryDir temp;
+        QTemporaryDir logs;
+        QVERIFY(temp.isValid() && logs.isValid());
+        FakeLoader loader;
+        loader.refuse("https://onejav.com/search/1111111", Failure(failure), "stop here", true);
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        downloader.setLogDirectory(logs.path());
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1111111\n2222222\n3333333")}, temp.path(), error,
+                                 nullptr, &loader));
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().at(2).toInt(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QCOMPARE(loader.pages.size(), 1);
+        QCOMPARE(loader.closeCount, 1);
+        QCOMPARE(downloader.stopReason(), QString("stop here"));
+        QVERIFY(QString::fromUtf8(readFile(downloader.logPath())).contains(name));
+    }
+
+    void builtInBrowserSkipsAndStopsFromItsWindow()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        FakeLoader loader;
+        loader.silent = true;
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1111111\n2222222\n3333333")}, temp.path(), error,
+                                 nullptr, &loader));
+        QTRY_COMPARE(loader.pages.size(), 1);
+        emit loader.skipRequested();
+        QVERIFY(loader.statuses.last().contains("2222222")); // shown before it is requested
+        QTRY_COMPARE_WITH_TIMEOUT(loader.pages.size(), 2, 5000);
+        emit loader.stopRequested();
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QCOMPARE(loader.closeCount, 1);
+        QVERIFY(!downloader.busy());
+        QTest::qWait(2500);
+        QCOMPARE(loader.pages.size(), 2);
     }
 
     void cancelsOneJavBatchDuringRequest()

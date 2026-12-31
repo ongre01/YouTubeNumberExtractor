@@ -8,6 +8,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTemporaryFile>
 #include <QUrlQuery>
 #include <charconv>
@@ -111,6 +112,24 @@ bool isTorrent(const QByteArray &body, QString *title = nullptr)
     return true;
 }
 
+QString failureName(Failure failure)
+{
+    switch (failure)
+    {
+    case Failure::Connection: return QStringLiteral("연결 실패");
+    case Failure::Challenge: return QStringLiteral("접속 확인 반복");
+    case Failure::Blocked: return QStringLiteral("사이트 차단");
+    case Failure::RateLimit: return QStringLiteral("요청 제한");
+    case Failure::PageFormat: return QStringLiteral("페이지 형식 변경");
+    case Failure::SearchRange: return QStringLiteral("검색 범위 초과");
+    case Failure::Download: return QStringLiteral("다운로드 실패");
+    case Failure::Save: return QStringLiteral("저장 실패");
+    case Failure::Engine: return QStringLiteral("엔진 오류");
+    case Failure::None: break;
+    }
+    return QStringLiteral("기타");
+}
+
 // The 7-8 digit numbers in a text, such as a file name.
 QStringList numbersIn(const QString &text)
 {
@@ -136,7 +155,7 @@ OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *pare
 }
 
 bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString &directory,
-                             QString &error, ChromeWindow *chrome)
+                             QString &error, ChromeWindow *chrome, PageLoader *loader)
 {
     error.clear();
     if (busy())
@@ -174,8 +193,17 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
     m_pending = numbers;
     m_details.clear();
     m_saved = m_failed = 0;
+    m_failures.clear();
     m_stopReason.clear();
-    m_chrome = chrome;
+    m_loader = loader;
+    m_chrome = loader ? nullptr : chrome;
+    if (m_loader)
+    {
+        connect(m_loader, &PageLoader::finished, this, &OneJavDownloader::takeResult);
+        connect(m_loader, &PageLoader::logLine, this, &OneJavDownloader::log);
+        connect(m_loader, &PageLoader::skipRequested, this, &OneJavDownloader::skip);
+        connect(m_loader, &PageLoader::stopRequested, this, &OneJavDownloader::cancel);
+    }
     if (m_chrome)
     {
         connect(m_chrome, &ChromeWindow::closedByUser, this, [this]()
@@ -187,7 +215,8 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
     m_log.open(m_logDirectory);
     log(QStringLiteral("작업 시작: 앱 %1, Qt %2, 방식 %3, 품번 %4개, 저장 폴더 %5")
             .arg(QCoreApplication::applicationVersion(), QString::fromLatin1(qVersion()),
-                 m_chrome ? QStringLiteral("Chrome 반자동") : QStringLiteral("Qt 자동"))
+                 m_loader ? QStringLiteral("내장 브라우저")
+                     : m_chrome ? QStringLiteral("Chrome 반자동") : QStringLiteral("Qt 자동"))
             .arg(numbers.size())
             .arg(QDir::toNativeSeparators(directory)));
     nextNumber();
@@ -199,6 +228,11 @@ void OneJavDownloader::nextNumber()
     m_matches.clear();
     m_download.clear();
     m_page = 1;
+    // The window shows the number that its skip button applies to, also while waiting.
+    if (m_loader)
+        m_loader->setStatus(QStringLiteral("OneJAV %1/%2 · %3: 대기 중")
+                                .arg(m_details.size() + 1).arg(m_details.size() + m_pending.size())
+                                .arg(m_pending.first()));
     m_timer.start(0);
 }
 
@@ -237,6 +271,25 @@ void OneJavDownloader::request()
     }
 
     const QUrl url = m_download.isEmpty() ? searchUrl() : m_download;
+    const QString step = m_download.isEmpty() ? QStringLiteral("검색 중 (%1페이지)").arg(m_page)
+                                              : QStringLiteral(".torrent 다운로드 중");
+    const int done = m_details.size();
+    const int total = m_details.size() + m_pending.size();
+    const QString description = QStringLiteral("OneJAV: %1 · %2").arg(m_pending.first(), step);
+    if (m_loader)
+    {
+        // The loader logs the address itself.
+        log(QStringLiteral("[%1] %2").arg(m_pending.first(), step));
+        m_loader->setStatus(QStringLiteral("OneJAV %1/%2 · %3: %4")
+                                .arg(done + 1).arg(total).arg(m_pending.first(), step));
+        m_lastRequest.start();
+        if (m_download.isEmpty())
+            m_loader->loadPage(url);
+        else
+            m_loader->loadFile(url);
+        emit progress(done, total, description);
+        return;
+    }
     log(QStringLiteral("[%1] 요청: %2").arg(m_pending.first(), url.toString()));
     QNetworkRequest request(url);
     request.setTransferTimeout(20000);
@@ -251,7 +304,8 @@ void OneJavDownloader::request()
         if (m_reply->bytesAvailable() > maxResponseBytes)
         {
             abortRequest();
-            complete(Outcome::Failed, QStringLiteral("응답 크기 제한(8 MiB) 초과"));
+            fail(m_download.isEmpty() ? Failure::PageFormat : Failure::Download,
+                 QStringLiteral("응답 크기 제한(8 MiB) 초과"));
         }
     });
     connect(m_reply, &QNetworkReply::finished, this, [this]()
@@ -262,28 +316,36 @@ void OneJavDownloader::request()
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         log(QStringLiteral("[%1] 응답: HTTP %2, %3 bytes").arg(m_pending.first()).arg(status)
                 .arg(reply->bytesAvailable()));
+        PageResult result;
+        result.url = reply->url();
         if (reply->error() != QNetworkReply::NoError || status != 200)
         {
-            const QString message = status == 429 ? QStringLiteral("요청 한도 초과 (HTTP 429)")
+            // A redirect that was not followed means the site no longer answers in place.
+            result.failure = status >= 300 && status < 400 ? Failure::PageFormat : failureOfStatus(status);
+            result.error = status == 429 ? QStringLiteral("요청 한도 초과 (HTTP 429)")
                 : status == 0 ? QStringLiteral("OneJAV 연결 실패: %1").arg(reply->errorString())
                               : QStringLiteral("요청 실패 (HTTP %1, 네트워크 코드 %2)")
                                     .arg(status).arg(int(reply->error()));
-            if (status == 429)
-                m_stopReason = message;
-            complete(Outcome::Failed, message);
-            if (status == 429 && busy())
-                cancel();
-            return;
+            result.stopBatch = status == 429;
         }
-        if (m_download.isEmpty())
-            readSearchPage(reply->url(), reply->readAll());
         else
-            saveTorrent(reply->readAll());
+            result.body = reply->readAll();
+        takeResult(result);
     });
-    emit progress(m_details.size(), m_details.size() + m_pending.size(),
-                  QStringLiteral("OneJAV: %1 · %2").arg(m_pending.first(),
-                      m_download.isEmpty() ? QStringLiteral("검색 중 (%1페이지)").arg(m_page)
-                                           : QStringLiteral(".torrent 다운로드 중")));
+    emit progress(done, total, description);
+}
+
+// The answer to one request, from the browser window or from Qt's network.
+void OneJavDownloader::takeResult(const PageResult &result)
+{
+    if (!busy())
+        return;
+    if (result.failure != Failure::None)
+        fail(result.failure, result.error, result.stopBatch);
+    else if (m_download.isEmpty())
+        readSearchPage(result.url, result.body);
+    else
+        saveTorrent(result.body);
 }
 
 void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &body)
@@ -300,17 +362,18 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
     auto links = anchor.globalMatch(html);
     if (!links.hasNext())
     {
-        complete(Outcome::Failed, QStringLiteral("검색 페이지 형식 또는 사이트 접근 제한 확인 필요"));
+        fail(Failure::PageFormat, QStringLiteral("검색 페이지 형식 또는 사이트 접근 제한 확인 필요"));
         return;
     }
     bool hasNext = false;
+    QSet<QUrl> downloads; // counted for the log
     while (links.hasNext())
     {
         const QString href = links.next().captured(2).replace(QStringLiteral("&amp;"), QStringLiteral("&"));
         QUrl url = pageUrl.resolved(QUrl(href, QUrl::StrictMode));
         url.setFragment({});
         if (!url.isValid() || url.scheme() != pageUrl.scheme() || url.host() != pageUrl.host()
-            || url.port(443) != 443 || !url.userInfo().isEmpty())
+            || url.port(443) != pageUrl.port(443) || !url.userInfo().isEmpty())
             continue;
         if (url.path() == pageUrl.path()
             && QUrlQuery(url).queryItemValue("page") == QString::number(m_page + 1))
@@ -320,17 +383,20 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
         const auto match = downloadPath.match(url.path());
         if (!match.hasMatch())
             continue;
+        downloads.insert(url);
         QString slug = match.captured(1);
         if (slug.startsWith("fc2", Qt::CaseInsensitive))
             slug.remove(0, 3);
         if (number.match(slug).captured(1) == m_pending.first() && !m_matches.contains(url))
             m_matches.append(url);
     }
+    log(QStringLiteral("[%1] 검색 결과 %2페이지: 다운로드 링크 %3개, 품번 일치 누적 %4개")
+            .arg(m_pending.first()).arg(m_page).arg(downloads.size()).arg(m_matches.size()));
     if (hasNext)
     {
         if (m_page == maxSearchPages)
         {
-            complete(Outcome::Failed, QStringLiteral("검색 범위를 초과해 전체 결과를 확인하지 못함"));
+            fail(Failure::SearchRange, QStringLiteral("검색 범위를 초과해 전체 결과를 확인하지 못함"));
             return;
         }
         ++m_page;
@@ -345,6 +411,8 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
         QStringList choices;
         for (int i = 0; i < m_matches.size(); ++i)
             choices << QStringLiteral("[%1] %2").arg(i + 1).arg(m_matches.at(i).path());
+        if (m_loader)
+            m_loader->setStatus(QStringLiteral("%1: 앱의 선택창에서 받을 파일을 고르세요.").arg(m_pending.first()));
         emit selectionRequired(m_pending.first(), choices);
     }
 }
@@ -376,9 +444,7 @@ void OneJavDownloader::openSearchPage()
     QString error;
     if (!m_chrome->open(url, error))
     {
-        m_stopReason = error;
-        complete(Outcome::Failed, error);
-        cancel();
+        fail(Failure::Engine, error, true);
         return;
     }
     // Only files that appear from now on belong to this number.
@@ -480,8 +546,14 @@ void OneJavDownloader::acceptFile()
 
 void OneJavDownloader::skip()
 {
-    if (busy() && m_poll.isActive())
-        complete(Outcome::Skipped, QStringLiteral("사용자가 건너뜀"));
+    if (!busy() || (!m_loader && !m_poll.isActive()))
+        return;
+    if (m_loader)
+    {
+        m_timer.stop();
+        m_loader->abort();
+    }
+    complete(Outcome::Skipped, QStringLiteral("사용자가 건너뜀"));
 }
 
 void OneJavDownloader::reopen()
@@ -509,29 +581,43 @@ void OneJavDownloader::saveTorrent(const QByteArray &body)
 {
     if (!isTorrent(body))
     {
-        complete(Outcome::Failed, QStringLiteral("유효한 .torrent 응답이 아님"));
+        fail(Failure::Download, QStringLiteral("유효한 .torrent 응답이 아님"));
         return;
     }
     // Publish a complete file without overwriting a file created during the transfer.
     QTemporaryFile file(m_directory.filePath(QStringLiteral(".onejav-XXXXXX")));
     if (!file.open() || file.write(body) != body.size() || !file.flush() || !file.rename(filePath()))
     {
-        complete(Outcome::Failed, QStringLiteral("저장 실패: %1").arg(file.errorString()));
+        fail(Failure::Save, QStringLiteral("저장 실패: %1").arg(file.errorString()));
         return;
     }
     file.setAutoRemove(false);
     complete(Outcome::Saved, QStringLiteral("저장 완료: %1").arg(QDir::toNativeSeparators(filePath())));
 }
 
-void OneJavDownloader::complete(Outcome outcome, const QString &message)
+void OneJavDownloader::fail(Failure failure, const QString &message, bool stopBatch)
+{
+    if (stopBatch)
+        m_stopReason = message;
+    complete(Outcome::Failed, message, failure);
+    if (stopBatch)
+        cancel(); // does nothing when this was the last item
+}
+
+void OneJavDownloader::complete(Outcome outcome, const QString &message, Failure failure)
 {
     m_poll.stop();
     m_held.clear();
+    QString line = message;
     if (outcome == Outcome::Saved)
         ++m_saved;
     else if (outcome == Outcome::Failed)
+    {
         ++m_failed;
-    m_details << QStringLiteral("%1: %2").arg(m_pending.takeFirst(), message);
+        ++m_failures[failure];
+        line += QStringLiteral(" [%1]").arg(failureName(failure));
+    }
+    m_details << QStringLiteral("%1: %2").arg(m_pending.takeFirst(), line);
     log(m_details.last());
     const bool last = m_pending.isEmpty();
     if (!last)
@@ -573,11 +659,24 @@ void OneJavDownloader::finish(bool cancelled)
         m_chrome->close();
         m_chrome = nullptr;
     }
+    if (m_loader)
+    {
+        disconnect(m_loader, nullptr, this, nullptr);
+        m_loader->close();
+        m_loader = nullptr;
+    }
     m_pending.clear();
     const int skipped = m_details.size() - m_saved - m_failed;
     log(QStringLiteral("작업 %1: 저장 %2건, 건너뜀 %3건, 실패 %4건")
             .arg(cancelled ? QStringLiteral("중단") : QStringLiteral("완료"))
             .arg(m_saved).arg(skipped).arg(m_failed));
+    if (!m_failures.isEmpty())
+    {
+        QStringList counts;
+        for (auto it = m_failures.cbegin(); it != m_failures.cend(); ++it)
+            counts << QStringLiteral("%1 %2건").arg(failureName(it.key())).arg(it.value());
+        log(QStringLiteral("실패 분류: %1").arg(counts.join(QStringLiteral(", "))));
+    }
     m_log.close();
     emit finished(m_saved, skipped, m_failed, cancelled, m_details);
 }

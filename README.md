@@ -11,7 +11,7 @@
 - 업로더가 작성한 댓글 우선 후보 정렬, 독립된 한 줄에 표시된 번호 우선 정렬
 - 7~8자리 숫자, `4845618_` 같은 끝의 `_` 허용
 - 후보 댓글 원문, 작성자, YouTube 댓글 링크 표시
-- `OneJAV .torrent 일괄 저장`: 모든 영상의 품번 후보를 중복 없이 검색해 시스템 다운로드 폴더에 메타데이터 파일 저장 (Windows는 Chrome 반자동 방식이 기본, 작업별 `.txt` 로그)
+- `OneJAV .torrent 일괄 저장`: 모든 영상의 품번 후보를 중복 없이 검색해 시스템 다운로드 폴더에 메타데이터 파일 저장 (Qt WebEngine이 있는 빌드는 내장 브라우저 방식이 기본, 작업별 `.txt` 로그)
 - 클립보드 TSV 복사, UTF-8 BOM CSV 저장, 조회 중단
 - **종료 시 YouTube URL 목록·댓글 페이지 수·API 키 저장**, 다음 실행 시 자동 복원
 - **Windows 11: API 키는 DPAPI로 암호화한 데이터만 INI에 저장** (평문 키 저장하지 않음, 로그에 기록하지 않음)
@@ -25,6 +25,7 @@
 - Windows 11 기준 설계; macOS 및 Linux 빌드도 Qt 6 환경에서 가능
 - Google Cloud의 **YouTube Data API v3** 활성화 및 API Key 필요
 - 대상 YouTube 영상에 공개 댓글이 있어야 함
+- OneJAV 내장 브라우저 방식에는 Qt 6.6 이상의 **Qt WebEngine, Qt WebChannel, Qt Positioning** 필요 (Qt Maintenance Tool에서 설치, Windows는 MSVC 키트). 없거나 `CONFIG+=no_webengine`이면 이 방식만 빼고 빌드됩니다.
 - OneJAV 반자동 저장에는 Windows와 Google Chrome 필요
 
 ## API 키 발급
@@ -55,7 +56,7 @@ qmake6 YouTubeNumberExtractor.pro CONFIG+=release
 nmake
 ```
 
-Qt Windows 패키지는 `qmake.exe`로 설치되는 경우가 있으므로 해당 Qt Kit의 qmake 경로를 직접 사용해도 됩니다. MSVC 빌드에는 해당 버전 Visual Studio Build Tools가 필요합니다. **실행 EXE 배포 시** 빌드한 Qt 버전의 `windeployqt.exe`로 Qt DLL 등을 배포해야 합니다.
+Qt Windows 패키지는 `qmake.exe`로 설치되는 경우가 있으므로 해당 Qt Kit의 qmake 경로를 직접 사용해도 됩니다. MSVC 빌드에는 해당 버전 Visual Studio Build Tools가 필요합니다. **실행 EXE 배포 시** 빌드한 Qt 버전의 `windeployqt.exe`로 Qt DLL 등을 배포해야 합니다. 내장 브라우저가 포함된 배포 폴더는 `QtWebEngineProcess.exe`, `resources`, `translations`까지 약 340 MB입니다(Qt 6.11.2 실측). VS 개발자 명령 프롬프트에서 실행해야 Visual C++ 재배포 패키지도 함께 복사됩니다.
 
 ## Windows용 Chrome 보안 DNS 실행 스크립트
 
@@ -73,9 +74,23 @@ Google Chrome이 설치된 Windows 10/11 PC에 [Chrome - 보안 DNS.cmd](<./Chro
 
 조회 결과에 품번 후보가 있으면 `OneJAV .torrent 일괄 저장` 버튼을 누를 수 있습니다. 표의 대표 후보뿐 아니라 **모든 영상의 모든 품번 후보**를 중복 없이 처리합니다. 끝의 `_`는 빼고 검색하며, 다운로드 폴더에 `<숫자>.torrent`가 이미 있으면 건너뜁니다.
 
-### Chrome 반자동 방식 (Windows 기본값)
+확인창에서 저장 방식을 고르고 **Yes**를 누릅니다.
 
-1. 확인창에서 **Chrome 반자동 방식**을 체크한 채 `Yes`를 누릅니다. 임시 프로필의 Chrome(보안 DNS)이 첫 품번의 검색 결과를 엽니다.
+### 내장 브라우저 방식 (Qt WebEngine이 있는 빌드의 기본값)
+
+1. 확인창에서 **내장 브라우저**를 고른 채 **Yes**를 누릅니다. 앱의 브라우저 창이 첫 품번을 검색합니다.
+2. 사이트의 접속 확인(사람 확인) 화면이 나오면 직접 통과합니다. 앱은 확인란을 누르거나 우회하지 않습니다.
+3. 품번이 일치하는 링크가 하나면 `<품번>.torrent`로 저장하고 다음 품번으로 넘어갑니다. 여러 개면 선택창을 띄우고, 없으면 건너뜁니다.
+4. **건너뛰기**는 창에 표시된 품번만 넘깁니다. **중단**이나 창 닫기는 작업을 끝냅니다.
+
+- 확인 화면이 같은 요청에서 5번 반복되거나 HTTP 429(요청 제한)가 오면 작업 전체를 중단합니다. 60초 안에 끝나지 않는 요청은 그 품번만 실패로 남깁니다.
+- 사이트와 그 하위 도메인(`file.onejav.com` 등)으로의 넘김만 따라가고, 팝업·다른 사이트 이동·요청하지 않은 다운로드는 막습니다.
+- 보안 DNS 전용 모드를 쓰고, 프로필은 디스크에 남기지 않으며 임시 폴더는 작업이 끝나면 지웁니다.
+- 2026-12-31에 실제 사이트에서 검색 3건과 파일 1건 저장을 확인했습니다(Qt 6.11.2). 사이트의 확인 정책이나 페이지 구조가 바뀌면 실패할 수 있습니다.
+
+### Chrome 반자동 방식
+
+1. 확인창에서 **Chrome 반자동**을 고르고 **Yes**를 누릅니다. 임시 프로필의 Chrome(보안 DNS)이 첫 품번의 검색 결과를 엽니다.
 2. 사이트의 접속 확인 화면이 나오면 통과할 때까지 기다리고, 확인란이 있으면 직접 누릅니다.
 3. 원하는 항목의 **Download**를 누릅니다. 앱이 파일을 확인해 `<품번>.torrent`로 저장하고 다음 품번을 새 탭으로 엽니다.
 4. 결과가 없으면 앱의 작은 창에서 **건너뛰기**를 누릅니다. Chrome을 닫았으면 **다시 열기**, 전체를 멈추려면 **중단**을 누릅니다.
@@ -88,17 +103,19 @@ Google Chrome이 설치된 Windows 10/11 PC에 [Chrome - 보안 DNS.cmd](<./Chro
 
 ### Qt 자동 방식
 
-체크를 해제하거나, Windows가 아니거나, Chrome이 없으면 앱이 직접 요청합니다. 정확히 일치하는 링크가 한 개면 저장하고 여러 개면 선택창을 띄웁니다. 선택창의 `취소`는 해당 품번만 건너뜁니다. 품번당 최대 10페이지, 응답당 8 MiB로 제한하고 HTTP 429(요청 제한)에서는 일괄 작업을 중단합니다. 사이트의 접속 확인이나 망의 연결 차단 때문에 실패할 수 있습니다.
+확인창에서 **Qt 자동**을 고르면 창 없이 앱이 직접 요청합니다(WebEngine과 Chrome이 없으면 이 방식만 있습니다). 정확히 일치하는 링크가 한 개면 저장하고 여러 개면 선택창을 띄웁니다. 선택창의 `취소`는 해당 품번만 건너뜁니다. 품번당 최대 10페이지, 응답당 8 MiB로 제한하고 HTTP 429(요청 제한)에서는 일괄 작업을 중단합니다. 사이트의 접속 확인이나 망의 연결 차단 때문에 실패할 수 있습니다.
 
 ### 로그
 
 작업마다 `%LOCALAPPDATA%\LocalTools\YouTubeNumberExtractor\logs\onejav-날짜-시각.txt`를 만들고 최근 20개를 남깁니다. 완료창의 **로그 열기**로 확인합니다.
 
 - 기록: 품번, 연 주소, 받은 파일 이름과 크기, 저장 결과, 중단 사유, 앱·Qt·Chrome 버전
-- 기록하지 않음: API 키, 쿠키, YouTube URL과 댓글. 사용자 폴더 경로는 `%USERPROFILE%`로 바꿔 적습니다.
+- 내장 브라우저 방식은 추가로 WebEngine·Chromium 버전, User-Agent, 보안 DNS, 접속 점검 결과(TLS, 암호화 SNI), 이동마다 HTTP 상태·걸린 시간·응답 헤더, 넘김 주소, 접속 확인 횟수와 통과 시간, 검색 결과 링크 수, 화면 스크립트 오류를 적습니다.
+- 실패한 품번에는 분류를 붙이고 마지막에 분류별 건수를 적습니다: 연결 실패, 접속 확인 반복, 사이트 차단, 요청 제한, 페이지 형식 변경, 검색 범위 초과, 다운로드 실패, 저장 실패, 엔진 오류
+- 기록하지 않음: API 키, 쿠키, IP 주소, 접속 확인 토큰(`__cf_chl_`), 페이지 본문, YouTube URL과 댓글. 사용자 폴더 경로는 `%USERPROFILE%`로 바꿔 적습니다.
 - 반자동 방식에서는 앱이 페이지를 읽지 않으므로 Chrome 화면의 오류(HTTP 상태, 접속 확인 실패 등)는 남지 않습니다.
 
-앱이 OneJAV에 보내는 정보는 검색할 번호뿐이며 요청 간격은 최소 2초입니다. 검색 주소(`/search/<번호>`)나 페이지 구조가 바뀌면 실패할 수 있습니다. 다운로드 권한이 있는 자료에만 사용하세요. `.torrent` 메타데이터만 저장하며, 토렌트 클라이언트를 실행하거나 원본 영상을 받지 않습니다.
+앱이 OneJAV에 보내는 검색어는 번호뿐이며 요청 간격은 최소 2초입니다. 내장 브라우저와 Chrome 방식은 일반 브라우저처럼 사이트의 스크립트와 광고도 불러옵니다. 내장 브라우저 방식은 작업을 시작할 때 `https://crypto.cloudflare.com/cdn-cgi/trace`를 한 번 열어 연결 암호화 상태를 기록합니다. 검색 주소(`/search/<번호>`)나 페이지 구조가 바뀌면 실패할 수 있습니다. 다운로드 권한이 있는 자료에만 사용하세요. `.torrent` 메타데이터만 저장하며, 토렌트 클라이언트를 실행하거나 원본 영상을 받지 않습니다.
 
 ## CSV 출력
 
@@ -126,13 +143,18 @@ YouTubeNumberExtractor/
 │  ├─ YouTubeApiClient.h/.cpp   # 공식 API 비동기 호출, 페이지네이션
 │  ├─ OneJavDownloader.h/.cpp   # 모든 품번 후보 일괄 검색 및 .torrent 저장
 │  ├─ ChromeWindow.h/.cpp       # 임시 프로필 Chrome 실행·종료 (반자동 저장)
+│  ├─ PageLoader.h              # 한 번에 한 주소를 불러오는 인터페이스, 실패 분류
+│  ├─ WebEngineLoader.h/.cpp    # 내장 브라우저 창, 접속 확인 대기, 파일 받기
 │  ├─ RunLog.h/.cpp             # 작업별 .txt 로그
 │  ├─ CommentAnalyzer.h/.cpp    # 품번 후보 추출
 │  ├─ VideoUrlParser.h/.cpp     # URL 검증, Video ID 추출
 │  └─ Models.h                  # 결과/후보 데이터 모델
 ├─ tests/
 │  ├─ CoreTests.pro
-│  └─ CoreTests.cpp             # URL/후보 추출, 설정, OneJAV 저장 Qt Test
+│  ├─ CoreTests.cpp             # URL/후보 추출, 설정, OneJAV 저장 Qt Test
+│  ├─ WebEngineTests.pro
+│  └─ WebEngineTests.cpp        # 내장 브라우저를 PC 안의 시험 서버로 확인
+├─ app.manifest                 # Windows 10/11 지원 선언 (내장 브라우저용)
 └─ .github/workflows/qt-ci.yml # Ubuntu 빌드/테스트 CI 예제
 ```
 
@@ -148,6 +170,16 @@ make -j2
 
 Windows에 Chrome이 있으면 `realChromeSavesItsOwnDownloads`가 실제 Chrome을 화면 밖에 띄워 PC 안의 시험 서버에서 저장까지 확인합니다. 그 밖의 환경에서는 건너뜁니다.
 
+내장 브라우저 테스트는 Qt WebEngine이 있는 환경에서 따로 빌드합니다. `tests/build/webengine` 폴더에서 `qmake ../../WebEngineTests.pro`로 구성해 빌드한 뒤 `WebEngineTests.exe`를 실행합니다. 창은 화면 밖에 띄우고 PC 안의 시험 서버에만 접속합니다.
+
+실제 사이트가 열리는지 다시 확인하려면 품번 3개 이상을 지정해 실행합니다. 화면에 창이 뜨며 접속 확인은 직접 통과해야 합니다. 받은 파일은 임시 폴더에서 검사한 뒤 지우고, 판정은 앱과 같은 로그 폴더에 남습니다.
+
+```powershell
+$env:ONEJAV_CHECK_NUMBERS = "번호1,번호2,번호3"
+$env:QTEST_FUNCTION_TIMEOUT = "3600000"
+.\WebEngineTests.exe realSiteConnectionCheck
+```
+
 ## 참조 문서
 
 - https://developers.google.com/youtube/v3/docs/videos/list
@@ -155,6 +187,8 @@ Windows에 Chrome이 있으면 `realChromeSavesItsOwnDownloads`가 실제 Chrome
 - https://developers.google.com/youtube/v3/docs/commentThreads
 - https://developers.google.com/youtube/v3/docs/comments
 - https://doc.qt.io/qt-6/qnetworkaccessmanager.html
+- https://doc.qt.io/qt-6/qwebenginepage.html
+- https://doc.qt.io/qt-6/qtwebengine-platform-notes.html
 
 ## PowerShell은 성공하지만 Qt에서 `API key not valid` 오류가 날 때
 

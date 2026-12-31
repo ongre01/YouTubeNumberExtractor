@@ -3,6 +3,9 @@
 #include "ChromeWindow.h"
 #include "Models.h"
 #include "OneJavDownloader.h"
+#ifdef ONEJAV_WEBENGINE
+#include "WebEngineLoader.h"
+#endif
 #include "YouTubeApiClient.h"
 
 #include <QMainWindow>
@@ -45,6 +48,9 @@ private slots:
     void exportCsv();
 
 private:
+    enum class DownloadMethod { Browser, Chrome, Network };
+
+    bool askDownloadMethod(const QString &directory, DownloadMethod &method);
     void buildUi();
     void buildManualDialog();
     void showManualStep(const QString &number, int index, int total);
@@ -63,6 +69,9 @@ private:
     YouTubeApiClient m_api;
     QNetworkAccessManager m_oneJavNetwork;
     ChromeWindow m_chrome; // Declared before m_torrents, which uses it.
+#ifdef ONEJAV_WEBENGINE
+    WebEngineLoader m_browser; // also used by m_torrents
+#endif
     OneJavDownloader m_torrents;
     QDialog *m_manualDialog = nullptr;
     QLabel *m_manualText = nullptr;

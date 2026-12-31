@@ -14,6 +14,7 @@ SOURCES += CoreTests.cpp \
            ../src/AppSettings.cpp
 HEADERS += ../src/VideoUrlParser.h \
            ../src/OneJavDownloader.h \
+           ../src/PageLoader.h \
            ../src/ChromeWindow.h \
            ../src/RunLog.h \
            ../src/CommentAnalyzer.h \
