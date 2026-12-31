@@ -7,11 +7,15 @@ INCLUDEPATH += ../src
 
 SOURCES += CoreTests.cpp \
            ../src/OneJavDownloader.cpp \
+           ../src/ChromeWindow.cpp \
+           ../src/RunLog.cpp \
            ../src/VideoUrlParser.cpp \
            ../src/CommentAnalyzer.cpp \
            ../src/AppSettings.cpp
 HEADERS += ../src/VideoUrlParser.h \
            ../src/OneJavDownloader.h \
+           ../src/ChromeWindow.h \
+           ../src/RunLog.h \
            ../src/CommentAnalyzer.h \
            ../src/Models.h \
            ../src/AppSettings.h

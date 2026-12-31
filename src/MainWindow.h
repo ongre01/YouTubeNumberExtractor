@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ChromeWindow.h"
 #include "Models.h"
 #include "OneJavDownloader.h"
 #include "YouTubeApiClient.h"
@@ -8,6 +9,7 @@
 #include <QNetworkAccessManager>
 
 class QCloseEvent;
+class QDialog;
 #include <QQueue>
 #include <QVector>
 
@@ -44,6 +46,9 @@ private slots:
 
 private:
     void buildUi();
+    void buildManualDialog();
+    void showManualStep(const QString &number, int index, int total);
+    void showManualNotice(const QString &message, bool canAccept);
     void loadSettings();
     void saveSettings();
     void setRunning(bool running);
@@ -57,7 +62,12 @@ private:
 
     YouTubeApiClient m_api;
     QNetworkAccessManager m_oneJavNetwork;
+    ChromeWindow m_chrome; // Declared before m_torrents, which uses it.
     OneJavDownloader m_torrents;
+    QDialog *m_manualDialog = nullptr;
+    QLabel *m_manualText = nullptr;
+    QLabel *m_manualNotice = nullptr;
+    QPushButton *m_acceptButton = nullptr;
     QPlainTextEdit *m_urlEdit = nullptr;
     QLineEdit *m_apiKeyEdit = nullptr;
     QLabel *m_keyDiagnostics = nullptr;

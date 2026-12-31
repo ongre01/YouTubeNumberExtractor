@@ -1,15 +1,19 @@
 #include "VideoUrlParser.h"
 #include "CommentAnalyzer.h"
 #include "AppSettings.h"
+#include "ChromeWindow.h"
 #include "OneJavDownloader.h"
 
 #include <QBuffer>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QSettings>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 
 #include <QtTest>
+#include <functional>
 
 namespace
 {
@@ -84,6 +88,69 @@ protected:
         return new TestReply(request, response.status, response.body, this);
     }
 };
+
+QByteArray torrentNamed(const QByteArray &name)
+{
+    return "d4:infod6:lengthi1e4:name" + QByteArray::number(name.size()) + ':' + name
+        + "12:piece lengthi16384e6:pieces20:" + QByteArray(20, '\0') + "ee";
+}
+
+// Stands in for the user's Chrome: "downloads" are files the test drops into a folder.
+class FakeChrome : public ChromeWindow
+{
+public:
+    QTemporaryDir folder;
+    QList<QUrl> opened;
+    QList<qint64> openedAt;
+    QElapsedTimer clock;
+    QString openError;
+    int closeCount = 0;
+    std::function<void(const QUrl &)> onOpen;
+
+    FakeChrome() { clock.start(); }
+
+    bool open(const QUrl &url, QString &error) override
+    {
+        if (!openError.isEmpty())
+        {
+            error = openError;
+            return false;
+        }
+        opened << url;
+        openedAt << clock.elapsed();
+        if (onOpen)
+            QTimer::singleShot(100, this, [this, url]() { onOpen(url); });
+        return true;
+    }
+
+    QString downloadDirectory() const override { return folder.path(); }
+    QString version() const override { return QStringLiteral("0.0-test"); }
+    void close() override { ++closeCount; }
+
+    void drop(const QString &name, const QByteArray &data)
+    {
+        QFile file(folder.filePath(name));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(data), data.size());
+    }
+};
+
+// The real Chrome, moved off the screen and without background traffic.
+class OffscreenChrome : public ChromeWindow
+{
+protected:
+    QStringList extraArguments() const override
+    {
+        return {"--window-position=-32000,-32000", "--disable-background-networking",
+                "--disable-component-update"};
+    }
+};
+
+QByteArray readFile(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
 }
 
 class CoreTests : public QObject
@@ -281,6 +348,230 @@ private slots:
         QCOMPARE(finished.first().at(2).toInt(), 2);
         QVERIFY(finished.first().at(3).toBool());
         QVERIFY(QDir(temp.path()).isEmpty());
+    }
+
+    void semiAutomaticSavesDownloadsInOrder()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QFile existing(temp.filePath("87654321.torrent"));
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("original"), 8);
+        existing.close();
+
+        TestNetwork network;
+        FakeChrome chrome;
+        const QByteArray first = torrentNamed("FC2-PPV-0012345");
+        const QByteArray second = torrentNamed("no code here");
+        chrome.onOpen = [&](const QUrl &url)
+        {
+            if (url.path().endsWith("0012345"))
+            {
+                // A download that is still running must not be taken.
+                chrome.drop("unfinished.torrent.crdownload", "d4:info");
+                chrome.drop("onejav.com_fc2ppv0012345.torrent", first);
+            }
+            else
+                chrome.drop("download.torrent", second);
+        };
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QSignalSpy steps(&downloader, &OneJavDownloader::manualStep);
+        QString error;
+        QVERIFY2(downloader.start({fromComment("87654321\n0012345_\n1234567")}, temp.path(), error, &chrome),
+                 qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(chrome.opened, QList<QUrl>({QUrl("https://onejav.com/search/0012345"),
+                                             QUrl("https://onejav.com/search/1234567")}));
+        QVERIFY(chrome.openedAt.at(1) - chrome.openedAt.at(0) >= 2000);
+        QCOMPARE(steps.size(), 2);
+        QCOMPARE(finished.first().at(0).toInt(), 2);
+        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QCOMPARE(finished.first().at(2).toInt(), 0);
+        QCOMPARE(readFile(temp.filePath("0012345.torrent")), first);
+        QCOMPARE(readFile(temp.filePath("1234567.torrent")), second);
+        QCOMPARE(readFile(temp.filePath("87654321.torrent")), QByteArray("original"));
+        QCOMPARE(chrome.closeCount, 1);
+        QVERIFY(QFile::exists(chrome.folder.filePath("unfinished.torrent.crdownload")));
+        QVERIFY(!QFile::exists(chrome.folder.filePath("download.torrent")));
+        QVERIFY(network.requests.isEmpty());
+    }
+
+    void semiAutomaticRejectsNonTorrentAndHoldsAnotherNumber()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        FakeChrome chrome;
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QSignalSpy notices(&downloader, &OneJavDownloader::manualNotice);
+        chrome.onOpen = [&](const QUrl &) { chrome.drop("page.torrent", "<html>Access denied</html>"); };
+        QString error;
+        QVERIFY(downloader.start({fromComment("1234567")}, temp.path(), error, &chrome));
+        QTRY_COMPARE_WITH_TIMEOUT(notices.size(), 1, 5000);
+        QCOMPARE(notices.at(0).at(1).toBool(), false);
+        QVERIFY(downloader.busy());
+
+        const QByteArray other = torrentNamed("FC2-PPV-7654321");
+        chrome.drop("other.torrent", other);
+        QTRY_COMPARE_WITH_TIMEOUT(notices.size(), 2, 5000);
+        QCOMPARE(notices.at(1).at(1).toBool(), true);
+        QVERIFY(notices.at(1).at(0).toString().contains("7654321"));
+        QVERIFY(!QFile::exists(temp.filePath("1234567.torrent")));
+        QTest::qWait(1200); // A held file is not reported twice.
+        QCOMPARE(notices.size(), 2);
+
+        downloader.acceptFile();
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().at(0).toInt(), 1);
+        QCOMPARE(readFile(temp.filePath("1234567.torrent")), other);
+    }
+
+    void semiAutomaticSkipsReopensAndCancels()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        FakeChrome chrome;
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1234567\n2222222\n3333333")}, temp.path(), error, &chrome));
+        QTRY_COMPARE(chrome.opened.size(), 1);
+        downloader.reopen();
+        QCOMPARE(chrome.opened.size(), 2);
+        QCOMPARE(chrome.opened.at(1), chrome.opened.at(0));
+        downloader.skip();
+        QTRY_COMPARE_WITH_TIMEOUT(chrome.opened.size(), 3, 5000);
+        QCOMPARE(chrome.opened.at(2), QUrl("https://onejav.com/search/2222222"));
+        downloader.cancel();
+        QCOMPARE(finished.size(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QCOMPARE(finished.first().at(2).toInt(), 0);
+        QCOMPARE(chrome.closeCount, 1);
+        QVERIFY(!downloader.busy());
+        QTest::qWait(700); // Nothing runs after the batch ends.
+        QCOMPARE(chrome.opened.size(), 3);
+        QVERIFY(QDir(temp.path()).isEmpty());
+    }
+
+    void semiAutomaticStopsWhenChromeCannotOpen()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        FakeChrome chrome;
+        chrome.openError = "no chrome";
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1234567\n2222222")}, temp.path(), error, &chrome));
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().at(2).toInt(), 1);
+        QVERIFY(finished.first().at(3).toBool());
+        QCOMPARE(downloader.stopReason(), QString("no chrome"));
+        QCOMPARE(chrome.closeCount, 1);
+    }
+
+    void writesJobLogWithoutUserFolderAndKeepsTwenty()
+    {
+        QTemporaryDir temp;
+        QTemporaryDir logs;
+        QVERIFY(temp.isValid() && logs.isValid());
+        for (int i = 0; i < 25; ++i)
+        {
+            QFile old(logs.filePath(QStringLiteral("onejav-20200101-0000%1-000.txt").arg(i, 2, 10, QChar('0'))));
+            QVERIFY(old.open(QIODevice::WriteOnly));
+        }
+        TestNetwork network;
+        FakeChrome chrome;
+        chrome.onOpen = [&](const QUrl &) { chrome.drop("a.torrent", torrentNamed("1234567")); };
+        OneJavDownloader downloader(network);
+        downloader.setLogDirectory(logs.path());
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1234567")}, temp.path(), error, &chrome));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+        QCOMPARE(QDir(logs.path()).entryList({"onejav-*.txt"}, QDir::Files).size(), 20);
+        const QString text = QString::fromUtf8(readFile(downloader.logPath()));
+        for (const auto &expected : {QStringLiteral("작업 시작"), QStringLiteral("Chrome 반자동"),
+                                     QStringLiteral("https://onejav.com/search/1234567"),
+                                     QStringLiteral("파일 감지: a.torrent"), QStringLiteral("저장 완료"),
+                                     QStringLiteral("Chrome 버전: 0.0-test"), QStringLiteral("작업 완료")})
+            QVERIFY2(text.contains(expected), qPrintable(expected));
+        QVERIFY(!text.contains(QDir::homePath(), Qt::CaseInsensitive));
+        QVERIFY(!text.contains(QDir::toNativeSeparators(QDir::homePath()), Qt::CaseInsensitive));
+        if (temp.path().startsWith(QDir::homePath(), Qt::CaseInsensitive))
+            QVERIFY(text.contains("%USERPROFILE%"));
+    }
+
+    void realChromeSavesItsOwnDownloads()
+    {
+#ifndef Q_OS_WIN
+        QSKIP("Windows only");
+#endif
+        if (ChromeWindow::findExecutable().isEmpty())
+            QSKIP("Google Chrome is not installed");
+
+        // Each search page starts its download by itself, as a click on the link would.
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> paths;
+        connect(&server, &QTcpServer::newConnection, &server, [&]()
+        {
+            while (QTcpSocket *socket = server.nextPendingConnection())
+            {
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                connect(socket, &QTcpSocket::readyRead, socket, [&, socket]()
+                {
+                    const QByteArray path = socket->readAll().split(' ').value(1);
+                    const QByteArray number = path.split('/').value(2);
+                    QByteArray status = "200 OK";
+                    QByteArray headers = "Content-Type: text/html\r\n";
+                    QByteArray body;
+                    if (path.startsWith("/search/"))
+                        body = "<a id='d' href='/torrent/" + number + "/download/1/" + number
+                             + ".torrent'>Download</a><script>document.getElementById('d').click()</script>";
+                    else if (path.startsWith("/torrent/"))
+                    {
+                        headers = "Content-Type: application/x-bittorrent\r\n"
+                                  "Content-Disposition: attachment\r\n";
+                        body = torrentNamed(number);
+                    }
+                    else
+                        status = "404 Not Found";
+                    paths << path;
+                    socket->write("HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: "
+                                  + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    socket->disconnectFromHost();
+                });
+            }
+        });
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TestNetwork network;
+        OffscreenChrome chrome;
+        OneJavDownloader downloader(network, nullptr,
+                                    QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString profile;
+        connect(&downloader, &OneJavDownloader::manualStep, this, [&]()
+        {
+            profile = QFileInfo(chrome.downloadDirectory()).path();
+        });
+        QString error;
+        QVERIFY(downloader.start({fromComment("1234567\n7654321")}, temp.path(), error, &chrome));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 60000);
+        QVERIFY2(finished.first().at(0).toInt() == 2,
+                 qPrintable(finished.first().at(4).toStringList().join(" / ")));
+        QCOMPARE(readFile(temp.filePath("1234567.torrent")), torrentNamed("1234567"));
+        QCOMPARE(readFile(temp.filePath("7654321.torrent")), torrentNamed("7654321"));
+        QVERIFY(paths.contains("/search/1234567") && paths.contains("/search/7654321"));
+        QVERIFY(!profile.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(profile), 20000);
     }
 
     void cancelsOneJavBatchDuringRequest()

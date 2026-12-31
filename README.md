@@ -11,7 +11,7 @@
 - 업로더가 작성한 댓글 우선 후보 정렬, 독립된 한 줄에 표시된 번호 우선 정렬
 - 7~8자리 숫자, `4845618_` 같은 끝의 `_` 허용
 - 후보 댓글 원문, 작성자, YouTube 댓글 링크 표시
-- `OneJAV .torrent 일괄 저장`: 모든 영상의 품번 후보를 중복 없이 검색해 시스템 다운로드 폴더에 메타데이터 파일 저장
+- `OneJAV .torrent 일괄 저장`: 모든 영상의 품번 후보를 중복 없이 검색해 시스템 다운로드 폴더에 메타데이터 파일 저장 (Windows는 Chrome 반자동 방식이 기본, 작업별 `.txt` 로그)
 - 클립보드 TSV 복사, UTF-8 BOM CSV 저장, 조회 중단
 - **종료 시 YouTube URL 목록·댓글 페이지 수·API 키 저장**, 다음 실행 시 자동 복원
 - **Windows 11: API 키는 DPAPI로 암호화한 데이터만 INI에 저장** (평문 키 저장하지 않음, 로그에 기록하지 않음)
@@ -25,6 +25,7 @@
 - Windows 11 기준 설계; macOS 및 Linux 빌드도 Qt 6 환경에서 가능
 - Google Cloud의 **YouTube Data API v3** 활성화 및 API Key 필요
 - 대상 YouTube 영상에 공개 댓글이 있어야 함
+- OneJAV 반자동 저장에는 Windows와 Google Chrome 필요
 
 ## API 키 발급
 
@@ -58,6 +59,8 @@ Qt Windows 패키지는 `qmake.exe`로 설치되는 경우가 있으므로 해�
 
 ## Windows용 Chrome 보안 DNS 실행 스크립트
 
+앱의 반자동 저장은 자체 임시 프로필을 쓰므로 이 스크립트가 필요하지 않습니다.
+
 Google Chrome이 설치된 Windows 10/11 PC에 [Chrome - 보안 DNS.cmd](<./Chrome - 보안 DNS.cmd>) **한 파일만** 복사해 더블 클릭하세요. Windows 기본 제공 PowerShell을 사용하며, 기존 바로가기(`.lnk`), Qt 앱, 관리자 권한은 필요하지 않습니다.
 
 - Chrome 설치 위치를 자동으로 찾고, `%LOCALAPPDATA%\Google\Chrome\User Data - Secure DNS` 전용 프로필로 `https://onejav.com/`을 새 창에 엽니다. 기존 바로가기의 전용 프로필이 있으면 그대로 사용합니다.
@@ -68,13 +71,34 @@ Google Chrome이 설치된 Windows 10/11 PC에 [Chrome - 보안 DNS.cmd](<./Chro
 
 ## OneJAV .torrent 일괄 저장
 
-1. 조회가 끝나고 품번 후보가 하나 이상 있으면 `OneJAV .torrent 일괄 저장` 버튼이 활성화됩니다. 행을 선택할 필요는 없습니다.
-2. 버튼을 누르고 저장 위치와 전송 범위를 확인합니다. 표의 대표 후보뿐 아니라 **모든 영상의 상세 목록에 있는 모든 품번 후보**를 순서대로 검색합니다. 끝의 `_`는 검색할 때만 제거하며, 중복 번호와 이미 다운로드 폴더에 `<숫자>.torrent`가 있는 번호는 다시 요청하지 않습니다.
-3. 정확히 일치하는 다운로드 링크가 한 개면 자동 저장하고, 여러 개면 목록에서 직접 선택합니다. 선택창의 `취소`는 해당 품번만 건너뛰고, 메인 창의 `중단`은 남은 작업을 중단합니다. 완료 창의 상세 정보에서 품번별 결과를 확인할 수 있습니다.
+조회 결과에 품번 후보가 있으면 `OneJAV .torrent 일괄 저장` 버튼을 누를 수 있습니다. 표의 대표 후보뿐 아니라 **모든 영상의 모든 품번 후보**를 중복 없이 처리합니다. 끝의 `_`는 빼고 검색하며, 다운로드 폴더에 `<숫자>.torrent`가 이미 있으면 건너뜁니다.
 
-OneJAV에는 검색할 번호만 보내며 YouTube API 키, URL, 댓글은 보내지 않습니다. 공개 웹 페이지의 링크 형식에 의존하므로 사이트 변경이나 접근 제한으로 검색이 실패할 수 있습니다. 요청 간격은 최소 2초이며, 품번당 최대 10페이지, 응답당 8 MiB로 제한합니다. HTTP 429(요청 제한)에서는 일괄 작업을 중단합니다.
+### Chrome 반자동 방식 (Windows 기본값)
 
-다운로드 권한이 있는 자료에만 사용하세요. `.torrent` 메타데이터만 저장하며, 토렌트 클라이언트를 실행하거나 원본 영상을 받지 않습니다.
+1. 확인창에서 **Chrome 반자동 방식**을 체크한 채 `Yes`를 누릅니다. 임시 프로필의 Chrome(보안 DNS)이 첫 품번의 검색 결과를 엽니다.
+2. 사이트의 접속 확인 화면이 나오면 통과할 때까지 기다리고, 확인란이 있으면 직접 누릅니다.
+3. 원하는 항목의 **Download**를 누릅니다. 앱이 파일을 확인해 `<품번>.torrent`로 저장하고 다음 품번을 새 탭으로 엽니다.
+4. 결과가 없으면 앱의 작은 창에서 **건너뛰기**를 누릅니다. Chrome을 닫았으면 **다시 열기**, 전체를 멈추려면 **중단**을 누릅니다.
+
+- 받은 파일이 `.torrent`가 아니면 지우고 다시 받도록 알립니다. 파일 이름이나 토렌트 이름의 7~8자리 번호가 지금 품번과 다르면, **이 파일로 저장**을 눌러야 저장합니다. 번호가 전혀 없는 파일은 지금 품번으로 바로 저장합니다.
+- 이 Chrome은 원격 디버깅(CDP)을 쓰지 않습니다. 원격 제어 중인 Chrome은 사이트의 접속 확인을 통과하지 못했기 때문입니다(2026-12-31 시험). 앱은 페이지를 읽거나 클릭하지 않고, 내려받은 파일만 읽습니다.
+- 작업이 끝나면 Chrome을 닫고 임시 프로필을 지웁니다. 이 창에서 받은 다른 파일도 함께 삭제되므로 다른 파일은 받지 마세요.
+- 조직 정책으로 Chrome 다운로드 폴더가 고정된 PC에서는 파일을 감지하지 못합니다.
+- 앱이 비정상 종료되면 Chrome 창과 임시 프로필(`%TEMP%\OneJav-Chrome-*`)이 남을 수 있습니다.
+
+### Qt 자동 방식
+
+체크를 해제하거나, Windows가 아니거나, Chrome이 없으면 앱이 직접 요청합니다. 정확히 일치하는 링크가 한 개면 저장하고 여러 개면 선택창을 띄웁니다. 선택창의 `취소`는 해당 품번만 건너뜁니다. 품번당 최대 10페이지, 응답당 8 MiB로 제한하고 HTTP 429(요청 제한)에서는 일괄 작업을 중단합니다. 사이트의 접속 확인이나 망의 연결 차단 때문에 실패할 수 있습니다.
+
+### 로그
+
+작업마다 `%LOCALAPPDATA%\LocalTools\YouTubeNumberExtractor\logs\onejav-날짜-시각.txt`를 만들고 최근 20개를 남깁니다. 완료창의 **로그 열기**로 확인합니다.
+
+- 기록: 품번, 연 주소, 받은 파일 이름과 크기, 저장 결과, 중단 사유, 앱·Qt·Chrome 버전
+- 기록하지 않음: API 키, 쿠키, YouTube URL과 댓글. 사용자 폴더 경로는 `%USERPROFILE%`로 바꿔 적습니다.
+- 반자동 방식에서는 앱이 페이지를 읽지 않으므로 Chrome 화면의 오류(HTTP 상태, 접속 확인 실패 등)는 남지 않습니다.
+
+앱이 OneJAV에 보내는 정보는 검색할 번호뿐이며 요청 간격은 최소 2초입니다. 검색 주소(`/search/<번호>`)나 페이지 구조가 바뀌면 실패할 수 있습니다. 다운로드 권한이 있는 자료에만 사용하세요. `.torrent` 메타데이터만 저장하며, 토렌트 클라이언트를 실행하거나 원본 영상을 받지 않습니다.
 
 ## CSV 출력
 
@@ -101,12 +125,14 @@ YouTubeNumberExtractor/
 │  ├─ AppSettings.h/.cpp        # QSettings INI 저장, Windows DPAPI 암호화
 │  ├─ YouTubeApiClient.h/.cpp   # 공식 API 비동기 호출, 페이지네이션
 │  ├─ OneJavDownloader.h/.cpp   # 모든 품번 후보 일괄 검색 및 .torrent 저장
+│  ├─ ChromeWindow.h/.cpp       # 임시 프로필 Chrome 실행·종료 (반자동 저장)
+│  ├─ RunLog.h/.cpp             # 작업별 .txt 로그
 │  ├─ CommentAnalyzer.h/.cpp    # 품번 후보 추출
 │  ├─ VideoUrlParser.h/.cpp     # URL 검증, Video ID 추출
 │  └─ Models.h                  # 결과/후보 데이터 모델
 ├─ tests/
 │  ├─ CoreTests.pro
-│  └─ CoreTests.cpp             # URL/후보 추출, 설정, OneJAV 모의 응답 Qt Test
+│  └─ CoreTests.cpp             # URL/후보 추출, 설정, OneJAV 저장 Qt Test
 └─ .github/workflows/qt-ci.yml # Ubuntu 빌드/테스트 CI 예제
 ```
 
@@ -119,6 +145,8 @@ qmake6 ../CoreTests.pro
 make -j2
 ./CoreTests
 ```
+
+Windows에 Chrome이 있으면 `realChromeSavesItsOwnDownloads`가 실제 Chrome을 화면 밖에 띄워 PC 안의 시험 서버에서 저장까지 확인합니다. 그 밖의 환경에서는 건너뜁니다.
 
 ## 참조 문서
 

@@ -5,11 +5,13 @@
 #include "VideoUrlParser.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QFileDialog>
 #include <QGroupBox>
@@ -26,8 +28,10 @@
 #include <QAbstractItemView>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScreen>
 #include <QSet>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -79,6 +83,11 @@ MainWindow::MainWindow(QWidget *parent)
     , m_torrents(m_oneJavNetwork, this)
 {
     buildUi();
+    buildManualDialog();
+    m_torrents.setLogDirectory(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                               + QStringLiteral("/logs"));
+    connect(&m_torrents, &OneJavDownloader::manualStep, this, &MainWindow::showManualStep);
+    connect(&m_torrents, &OneJavDownloader::manualNotice, this, &MainWindow::showManualNotice);
     connect(&m_api, &YouTubeApiClient::progress, this, [this](const QString &description)
     {
         m_progressText->setText(description);
@@ -125,14 +134,21 @@ MainWindow::MainWindow(QWidget *parent)
             [this](int saved, int skipped, int failed, bool cancelled, const QStringList &details)
     {
         setRunning(false);
+        m_manualDialog->hide();
         const QString summary = QStringLiteral("OneJAV %1: 저장 %2건 / 건너뜀 %3건 / 실패 %4건")
             .arg(cancelled ? QStringLiteral("중단") : QStringLiteral("완료"))
             .arg(saved).arg(skipped).arg(failed);
         m_progressText->setText(summary);
         QMessageBox report(failed ? QMessageBox::Warning : QMessageBox::Information,
                            QStringLiteral("OneJAV 다운로드"), summary, QMessageBox::Ok, this);
+        report.setInformativeText(m_torrents.stopReason());
         report.setDetailedText(details.join('\n'));
+        const QString logPath = m_torrents.logPath();
+        QPushButton *openLog = logPath.isEmpty()
+            ? nullptr : report.addButton(QStringLiteral("로그 열기"), QMessageBox::ActionRole);
         report.exec();
+        if (openLog && report.clickedButton() == openLog)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(logPath));
     });
     loadSettings();
 }
@@ -170,6 +186,13 @@ void MainWindow::saveSettings()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_torrents.busy())
+    {
+        // No completion report while the window is closing.
+        const QSignalBlocker blocker(&m_torrents);
+        m_torrents.cancel();
+        m_manualDialog->hide();
+    }
     saveSettings();
     QMainWindow::closeEvent(event);
 }
@@ -290,6 +313,70 @@ void MainWindow::buildUi()
     connect(csvButton, &QPushButton::clicked, this, &MainWindow::exportCsv);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &MainWindow::showSelectedDetails);
     statusBar()->showMessage(QStringLiteral("공식 YouTube Data API v3 | 종료 시 URL·설정 저장 (Windows API 키는 DPAPI 암호화)"));
+}
+
+void MainWindow::buildManualDialog()
+{
+    // Stays above Chrome, where the user spends a semi-automatic batch.
+    m_manualDialog = new QDialog(this, Qt::Tool | Qt::WindowStaysOnTopHint);
+    m_manualDialog->setWindowTitle(QStringLiteral("OneJAV 반자동 저장"));
+    auto *layout = new QVBoxLayout(m_manualDialog);
+    layout->setSizeConstraint(QLayout::SetFixedSize);
+    m_manualText = new QLabel();
+    m_manualText->setWordWrap(true);
+    m_manualText->setFixedWidth(420);
+    m_manualNotice = new QLabel();
+    m_manualNotice->setWordWrap(true);
+    m_manualNotice->setFixedWidth(420);
+    m_manualNotice->setTextFormat(Qt::PlainText); // Holds file names.
+    layout->addWidget(m_manualText);
+    layout->addWidget(m_manualNotice);
+
+    auto *buttons = new QHBoxLayout();
+    m_acceptButton = new QPushButton(QStringLiteral("이 파일로 저장"));
+    auto *reopenButton = new QPushButton(QStringLiteral("다시 열기"));
+    auto *skipButton = new QPushButton(QStringLiteral("건너뛰기"));
+    auto *stopButton = new QPushButton(QStringLiteral("중단"));
+    buttons->addStretch();
+    for (QPushButton *button : {m_acceptButton, reopenButton, skipButton, stopButton})
+    {
+        button->setAutoDefault(false);
+        buttons->addWidget(button);
+    }
+    layout->addLayout(buttons);
+
+    connect(m_acceptButton, &QPushButton::clicked, this, [this]() { m_torrents.acceptFile(); });
+    connect(reopenButton, &QPushButton::clicked, this, [this]() { m_torrents.reopen(); });
+    connect(skipButton, &QPushButton::clicked, this, [this]() { m_torrents.skip(); });
+    connect(stopButton, &QPushButton::clicked, this, [this]() { m_torrents.cancel(); });
+    // Closing this window stops the batch, as its stop button does.
+    connect(m_manualDialog, &QDialog::rejected, this, [this]() { m_torrents.cancel(); });
+}
+
+void MainWindow::showManualStep(const QString &number, int index, int total)
+{
+    m_manualText->setText(QStringLiteral(
+        "<b>품번 %1</b> (%2/%3)<br>Chrome의 검색 결과에서 <b>Download</b>를 누르세요. "
+        "받은 파일은 자동으로 저장하고 다음 품번을 엽니다.<br>"
+        "결과가 없으면 <b>건너뛰기</b>를, Chrome이 파일을 보류하면 <b>유지</b>를 누르세요.")
+        .arg(number).arg(index).arg(total));
+    showManualNotice({}, false);
+    if (m_manualDialog->isVisible())
+        return;
+    m_manualDialog->adjustSize();
+    const QRect area = screen()->availableGeometry();
+    m_manualDialog->move(area.right() - m_manualDialog->width() - 16,
+                         area.bottom() - m_manualDialog->height() - 48);
+    m_manualDialog->show();
+}
+
+void MainWindow::showManualNotice(const QString &message, bool canAccept)
+{
+    m_manualNotice->setText(message);
+    m_manualNotice->setVisible(!message.isEmpty());
+    m_acceptButton->setVisible(canAccept);
+    if (!message.isEmpty())
+        QApplication::alert(this);
 }
 
 void MainWindow::updateKeyDiagnostics()
@@ -606,17 +693,35 @@ void MainWindow::downloadTorrents()
                              QStringLiteral("시스템 다운로드 폴더를 찾지 못했습니다."));
         return;
     }
-    if (QMessageBox::question(this, QStringLiteral("OneJAV .torrent 일괄 저장"),
-            QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
-                           "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
-                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n\n"
-                           "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
-                .arg(QDir::toNativeSeparators(directory)),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("OneJAV .torrent 일괄 저장"),
+        QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
+                       "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
+                       "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n\n"
+                       "다운로드 권한이 있는 자료만 이용하세요. 계속하시겠습니까?")
+            .arg(QDir::toNativeSeparators(directory)),
+        QMessageBox::Yes | QMessageBox::No, this);
+    confirm.setDefaultButton(QMessageBox::No);
+    QCheckBox *manual = nullptr;
+#ifdef Q_OS_WIN
+    if (!ChromeWindow::findExecutable().isEmpty())
+    {
+        manual = new QCheckBox(QStringLiteral("Chrome 반자동 방식 (Download는 직접 누름)"));
+        manual->setChecked(true);
+        confirm.setCheckBox(manual);
+        confirm.setInformativeText(QStringLiteral(
+            "품번별 검색 결과를 임시 프로필의 Chrome(보안 DNS)으로 엽니다. Download를 누르면 앱이 파일을 "
+            "확인해 저장하고 다음 품번을 엽니다.\n"
+            "이 Chrome 창은 작업이 끝나면 닫고 지우므로 다른 파일은 받지 마세요.\n"
+            "체크를 해제하면 Qt 자동 방식을 사용합니다. "
+            "사이트의 접속 확인 때문에 실패할 수 있습니다."));
+    }
+#endif
+    if (confirm.exec() != QMessageBox::Yes)
         return;
 
     QString error;
-    if (!m_torrents.start(m_results, directory, error))
+    ChromeWindow *chrome = manual && manual->isChecked() ? &m_chrome : nullptr;
+    if (!m_torrents.start(m_results, directory, error, chrome))
     {
         QMessageBox::warning(this, QStringLiteral("OneJAV 다운로드 실패"), error);
         return;

@@ -1,5 +1,8 @@
 #include "OneJavDownloader.h"
 
+#include "ChromeWindow.h"
+
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -9,12 +12,14 @@
 #include <QUrlQuery>
 #include <charconv>
 #include <string_view>
+#include <utility>
 
 namespace
 {
 constexpr int requestIntervalMs = 2000;
 constexpr int maxResponseBytes = 8 * 1024 * 1024;
 constexpr int maxSearchPages = 10;
+constexpr int downloadPollMs = 500;
 
 bool readString(std::string_view &data, std::string_view &value)
 {
@@ -32,7 +37,7 @@ bool readString(std::string_view &data, std::string_view &value)
 }
 
 // Walk bencode by byte length: binary piece hashes can contain arbitrary delimiters.
-bool readValue(std::string_view &data, int depth, bool info = false)
+bool readValue(std::string_view &data, int depth, bool info = false, std::string_view *name = nullptr)
 {
     if (data.empty() || depth > 64)
         return false;
@@ -74,13 +79,18 @@ bool readValue(std::string_view &data, int depth, bool info = false)
         {
             const bool stringValue = data.front() >= '0' && data.front() <= '9';
             if (key == "name")
+            {
                 hasName = stringValue;
+                std::string_view rest = data;
+                if (stringValue && name)
+                    readString(rest, *name);
+            }
             if (key == "piece length")
                 hasPieceLength = data.front() == 'i';
             if ((key == "pieces" && stringValue) || (key == "file tree" && data.front() == 'd'))
                 hasPieces = true;
         }
-        if (!readValue(data, depth + 1, infoKey))
+        if (!readValue(data, depth + 1, infoKey, name))
             return false;
     }
     if (data.empty())
@@ -88,18 +98,45 @@ bool readValue(std::string_view &data, int depth, bool info = false)
     data.remove_prefix(1);
     return (depth != 0 || hasInfo) && (!info || (hasName && hasPieceLength && hasPieces));
 }
+
+// A complete .torrent: one bencoded dictionary with a usable "info" entry.
+bool isTorrent(const QByteArray &body, QString *title = nullptr)
+{
+    std::string_view data(body.constData(), body.size());
+    std::string_view name;
+    if (!body.startsWith('d') || !readValue(data, 0, false, &name) || !data.empty())
+        return false;
+    if (title)
+        *title = QString::fromUtf8(name.data(), qsizetype(name.size()));
+    return true;
 }
 
-OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *parent)
+// The 7-8 digit numbers in a text, such as a file name.
+QStringList numbersIn(const QString &text)
+{
+    static const QRegularExpression number(QStringLiteral("(?<![0-9])([0-9]{7,8})(?![0-9])"));
+    QStringList numbers;
+    auto matches = number.globalMatch(text);
+    while (matches.hasNext())
+        numbers << matches.next().captured(1);
+    numbers.removeDuplicates();
+    return numbers;
+}
+}
+
+OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *parent, const QUrl &site)
     : QObject(parent)
     , m_network(network)
+    , m_site(site)
 {
     m_timer.setSingleShot(true);
     connect(&m_timer, &QTimer::timeout, this, &OneJavDownloader::request);
+    m_poll.setInterval(downloadPollMs);
+    connect(&m_poll, &QTimer::timeout, this, &OneJavDownloader::checkDownloads);
 }
 
 bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString &directory,
-                             QString &error)
+                             QString &error, ChromeWindow *chrome)
 {
     error.clear();
     if (busy())
@@ -137,6 +174,22 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
     m_pending = numbers;
     m_details.clear();
     m_saved = m_failed = 0;
+    m_stopReason.clear();
+    m_chrome = chrome;
+    if (m_chrome)
+    {
+        connect(m_chrome, &ChromeWindow::closedByUser, this, [this]()
+        {
+            if (busy())
+                notice(QStringLiteral("Chrome 창이 닫혔습니다. '다시 열기'를 누르세요."), false);
+        });
+    }
+    m_log.open(m_logDirectory);
+    log(QStringLiteral("작업 시작: 앱 %1, Qt %2, 방식 %3, 품번 %4개, 저장 폴더 %5")
+            .arg(QCoreApplication::applicationVersion(), QString::fromLatin1(qVersion()),
+                 m_chrome ? QStringLiteral("Chrome 반자동") : QStringLiteral("Qt 자동"))
+            .arg(numbers.size())
+            .arg(QDir::toNativeSeparators(directory)));
     nextNumber();
     return true;
 }
@@ -147,6 +200,15 @@ void OneJavDownloader::nextNumber()
     m_download.clear();
     m_page = 1;
     m_timer.start(0);
+}
+
+QUrl OneJavDownloader::searchUrl() const
+{
+    QUrl url = m_site;
+    url.setPath(QStringLiteral("/search/") + m_pending.first());
+    if (m_page > 1)
+        url.setQuery(QStringLiteral("page=%1").arg(m_page));
+    return url;
 }
 
 QString OneJavDownloader::filePath() const
@@ -168,13 +230,14 @@ void OneJavDownloader::request()
         return;
     }
 
-    QUrl url = m_download;
-    if (url.isEmpty())
+    if (m_chrome)
     {
-        url = QUrl(QStringLiteral("https://onejav.com/search/") + m_pending.first());
-        if (m_page > 1)
-            url.setQuery(QStringLiteral("page=%1").arg(m_page));
+        openSearchPage();
+        return;
     }
+
+    const QUrl url = m_download.isEmpty() ? searchUrl() : m_download;
+    log(QStringLiteral("[%1] 요청: %2").arg(m_pending.first(), url.toString()));
     QNetworkRequest request(url);
     request.setTransferTimeout(20000);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
@@ -197,12 +260,16 @@ void OneJavDownloader::request()
         m_reply = nullptr;
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        log(QStringLiteral("[%1] 응답: HTTP %2, %3 bytes").arg(m_pending.first()).arg(status)
+                .arg(reply->bytesAvailable()));
         if (reply->error() != QNetworkReply::NoError || status != 200)
         {
             const QString message = status == 429 ? QStringLiteral("요청 한도 초과 (HTTP 429)")
                 : status == 0 ? QStringLiteral("OneJAV 연결 실패: %1").arg(reply->errorString())
                               : QStringLiteral("요청 실패 (HTTP %1, 네트워크 코드 %2)")
                                     .arg(status).arg(int(reply->error()));
+            if (status == 429)
+                m_stopReason = message;
             complete(Outcome::Failed, message);
             if (status == 429 && busy())
                 cancel();
@@ -300,10 +367,147 @@ void OneJavDownloader::choose(int index)
     m_timer.start(0);
 }
 
+void OneJavDownloader::openSearchPage()
+{
+    const QString number = m_pending.first();
+    const QUrl url = searchUrl();
+    log(QStringLiteral("[%1] Chrome에서 검색 페이지 열기: %2").arg(number, url.toString()));
+    m_lastRequest.start();
+    QString error;
+    if (!m_chrome->open(url, error))
+    {
+        m_stopReason = error;
+        complete(Outcome::Failed, error);
+        cancel();
+        return;
+    }
+    // Only files that appear from now on belong to this number.
+    m_ignored = downloadedFiles();
+    m_sizes.clear();
+    m_poll.start();
+    const int index = m_details.size() + 1;
+    const int total = m_details.size() + m_pending.size();
+    emit manualStep(number, index, total);
+    if (m_poll.isActive()) // A slot may have cancelled the batch.
+        emit progress(m_details.size(), total,
+                      QStringLiteral("OneJAV %1/%2 · %3: Chrome에서 Download를 누르세요.")
+                          .arg(index).arg(total).arg(number));
+}
+
+QStringList OneJavDownloader::downloadedFiles() const
+{
+    const QString folder = m_chrome ? m_chrome->downloadDirectory() : QString();
+    // An empty path would mean the current directory.
+    return folder.isEmpty() ? QStringList() : QDir(folder).entryList(QDir::Files, QDir::Name);
+}
+
+void OneJavDownloader::checkDownloads()
+{
+    const QStringList names = downloadedFiles();
+    for (const QString &name : names)
+    {
+        // Chrome gives a file its final name only when the download is complete.
+        if (m_ignored.contains(name) || name.endsWith(QStringLiteral(".crdownload"), Qt::CaseInsensitive)
+            || name.endsWith(QStringLiteral(".tmp"), Qt::CaseInsensitive))
+            continue;
+        const QString path = QDir(m_chrome->downloadDirectory()).filePath(name);
+        const qint64 size = QFileInfo(path).size();
+        if (size == 0 || m_sizes.value(name, -1) != size)
+        {
+            m_sizes.insert(name, size);
+            continue;
+        }
+        m_sizes.remove(name);
+        takeFile(path);
+        return; // takeFile may have moved on to the next number.
+    }
+}
+
+void OneJavDownloader::takeFile(const QString &path)
+{
+    const QString number = m_pending.first();
+    const QString name = QFileInfo(path).fileName();
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        m_ignored << name;
+        notice(QStringLiteral("받은 파일을 읽을 수 없습니다(%1): %2").arg(name, file.errorString()), false);
+        return;
+    }
+    const QByteArray body = file.read(maxResponseBytes + 1);
+    file.close();
+    log(QStringLiteral("[%1] 파일 감지: %2 (%3 bytes)").arg(number, name).arg(QFileInfo(path).size()));
+
+    QString title;
+    if (body.size() > maxResponseBytes || !isTorrent(body, &title))
+    {
+        if (!file.remove())
+            m_ignored << name;
+        notice(QStringLiteral("받은 파일이 .torrent가 아닙니다(%1). 다시 받아 주세요.").arg(name), false);
+        return;
+    }
+    const QStringList numbers = numbersIn(name + ' ' + title);
+    if (!numbers.isEmpty() && !numbers.contains(number))
+    {
+        m_held = path;
+        m_ignored << name;
+        notice(QStringLiteral("받은 파일의 품번(%1)이 지금 품번과 다릅니다. 다시 받거나, "
+                              "맞는 파일이면 '이 파일로 저장'을 누르세요.").arg(numbers.join(", ")), true);
+        return;
+    }
+    if (!file.remove())
+        m_ignored << name;
+    saveTorrent(body);
+}
+
+void OneJavDownloader::acceptFile()
+{
+    if (!busy() || m_held.isEmpty())
+        return;
+    QFile file(m_held);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        notice(QStringLiteral("받은 파일을 읽을 수 없습니다: %1").arg(file.errorString()), false);
+        return;
+    }
+    const QByteArray body = file.read(maxResponseBytes + 1);
+    file.close();
+    file.remove();
+    m_held.clear();
+    log(QStringLiteral("[%1] 사용자가 품번이 다른 파일의 저장을 선택").arg(m_pending.first()));
+    saveTorrent(body);
+}
+
+void OneJavDownloader::skip()
+{
+    if (busy() && m_poll.isActive())
+        complete(Outcome::Skipped, QStringLiteral("사용자가 건너뜀"));
+}
+
+void OneJavDownloader::reopen()
+{
+    if (!busy() || !m_poll.isActive())
+        return;
+    log(QStringLiteral("[%1] 검색 페이지 다시 열기").arg(m_pending.first()));
+    QString error;
+    if (!m_chrome->open(searchUrl(), error))
+        notice(error, false);
+}
+
+void OneJavDownloader::notice(const QString &message, bool canAccept)
+{
+    log(QStringLiteral("[%1] %2").arg(m_pending.first(), message));
+    emit manualNotice(message, canAccept);
+}
+
+void OneJavDownloader::log(const QString &message)
+{
+    m_log.write(message);
+}
+
 void OneJavDownloader::saveTorrent(const QByteArray &body)
 {
-    std::string_view data(body.constData(), body.size());
-    if (!body.startsWith('d') || !readValue(data, 0) || !data.empty())
+    if (!isTorrent(body))
     {
         complete(Outcome::Failed, QStringLiteral("유효한 .torrent 응답이 아님"));
         return;
@@ -321,11 +525,14 @@ void OneJavDownloader::saveTorrent(const QByteArray &body)
 
 void OneJavDownloader::complete(Outcome outcome, const QString &message)
 {
+    m_poll.stop();
+    m_held.clear();
     if (outcome == Outcome::Saved)
         ++m_saved;
     else if (outcome == Outcome::Failed)
         ++m_failed;
     m_details << QStringLiteral("%1: %2").arg(m_pending.takeFirst(), message);
+    log(m_details.last());
     const bool last = m_pending.isEmpty();
     if (!last)
         nextNumber();
@@ -355,6 +562,22 @@ void OneJavDownloader::cancel()
 
 void OneJavDownloader::finish(bool cancelled)
 {
+    m_poll.stop();
+    if (m_chrome)
+    {
+        // The version file is inside the profile that close() deletes.
+        const QString version = m_chrome->version();
+        if (!version.isEmpty())
+            log(QStringLiteral("Chrome 버전: %1").arg(version));
+        disconnect(m_chrome, nullptr, this, nullptr);
+        m_chrome->close();
+        m_chrome = nullptr;
+    }
     m_pending.clear();
-    emit finished(m_saved, m_details.size() - m_saved - m_failed, m_failed, cancelled, m_details);
+    const int skipped = m_details.size() - m_saved - m_failed;
+    log(QStringLiteral("작업 %1: 저장 %2건, 건너뜀 %3건, 실패 %4건")
+            .arg(cancelled ? QStringLiteral("중단") : QStringLiteral("완료"))
+            .arg(m_saved).arg(skipped).arg(m_failed));
+    m_log.close();
+    emit finished(m_saved, skipped, m_failed, cancelled, m_details);
 }
