@@ -39,6 +39,7 @@ struct PageResult
     Failure failure = Failure::None;
     QString error;          // set with a failure
     bool stopBatch = false; // the next items would fail too
+    bool permanent = false; // the same request would fail the same way again
 };
 
 // Loads one address at a time for a .torrent batch.

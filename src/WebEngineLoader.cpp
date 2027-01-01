@@ -27,7 +27,7 @@ namespace
 {
 constexpr int requestTimeoutMs = 60000;
 constexpr qsizetype maxResponseBytes = 8 * 1024 * 1024;
-constexpr int maxChallenges = 5;
+constexpr int challengeChances = 11; // the first try and ten more, then the batch stops
 constexpr int maxScriptErrors = 20;
 constexpr int maxBlockedMoves = 20;
 
@@ -486,14 +486,15 @@ void WebEngineLoader::onChallenge(int status)
     if (++m_challenges == 1)
         m_challengeClock.start();
     log(QStringLiteral("접속 확인 화면 %1번째 (HTTP %2)").arg(m_challenges).arg(status));
-    if (m_challenges >= maxChallenges)
+    if (m_challenges > challengeChances)
     {
-        fail(Failure::Challenge, QStringLiteral("접속 확인 화면이 %1번 반복됨").arg(maxChallenges), true);
+        fail(Failure::Challenge, QStringLiteral("접속 확인 화면이 %1번 반복됨").arg(m_challenges), true);
         return;
     }
     m_state = State::Challenged;
     m_timer.stop(); // the user takes as long as it takes
-    showNotice(QStringLiteral("사이트의 사람 확인 화면입니다. 직접 통과해 주세요. 통과하면 자동으로 이어 갑니다."));
+    showNotice(QStringLiteral("사이트의 사람 확인 화면입니다 (%1/%2). 직접 통과해 주세요. 통과하면 자동으로 이어 갑니다.")
+                   .arg(m_challenges).arg(challengeChances));
     attract(*m_session->window);
 }
 
@@ -554,7 +555,7 @@ void WebEngineLoader::onDownloadRequested(QWebEngineDownloadRequest *download)
     if (download->totalBytes() > maxResponseBytes)
     {
         download->cancel();
-        fail(Failure::Download, QStringLiteral("파일 크기 제한(8 MiB) 초과"));
+        fail(Failure::Download, QStringLiteral("파일 크기 제한(8 MiB) 초과"), false, true);
         return;
     }
     m_download = download;
@@ -567,7 +568,7 @@ void WebEngineLoader::onDownloadRequested(QWebEngineDownloadRequest *download)
         if (download != m_download)
             return;
         if (download->receivedBytes() > maxResponseBytes)
-            fail(Failure::Download, QStringLiteral("파일 크기 제한(8 MiB) 초과"));
+            fail(Failure::Download, QStringLiteral("파일 크기 제한(8 MiB) 초과"), false, true);
         else
             m_timer.start();
     });
@@ -600,7 +601,7 @@ void WebEngineLoader::onDownloadState(QWebEngineDownloadRequest *download)
     file.remove();
     if (body.size() > maxResponseBytes)
     {
-        fail(Failure::Download, QStringLiteral("파일 크기 제한(8 MiB) 초과"));
+        fail(Failure::Download, QStringLiteral("파일 크기 제한(8 MiB) 초과"), false, true);
         return;
     }
     log(QStringLiteral("다운로드 완료: %1 bytes").arg(body.size()));
@@ -649,7 +650,7 @@ void WebEngineLoader::succeed(const QUrl &url, const QByteArray &body)
     deliver(result);
 }
 
-void WebEngineLoader::fail(Failure failure, const QString &error, bool stopBatch)
+void WebEngineLoader::fail(Failure failure, const QString &error, bool stopBatch, bool permanent)
 {
     m_timer.stop();
     m_state = State::Idle;
@@ -665,6 +666,7 @@ void WebEngineLoader::fail(Failure failure, const QString &error, bool stopBatch
     result.failure = failure;
     result.error = error;
     result.stopBatch = stopBatch;
+    result.permanent = permanent;
     deliver(result);
 }
 

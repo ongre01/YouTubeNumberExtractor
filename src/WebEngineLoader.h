@@ -60,7 +60,7 @@ private:
     void logPassedCheck();
     void logScriptError(const QString &message, int line, const QString &source);
     void succeed(const QUrl &url, const QByteArray &body);
-    void fail(Failure failure, const QString &error, bool stopBatch = false);
+    void fail(Failure failure, const QString &error, bool stopBatch = false, bool permanent = false);
     void deliver(const PageResult &result);
     void showNotice(const QString &text);
     void log(const QString &line);

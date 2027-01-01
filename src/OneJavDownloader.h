@@ -39,6 +39,12 @@ public:
     void reopen();
     void acceptFile();
 
+    // A request that fails for a passing reason is made again after a rest, at most this many
+    // times. A Chrome batch has no requests of the app to repeat.
+    void setRetryPolicy(int retries, int delayMs) { m_retryLimit = retries; m_retryDelayMs = delayMs; }
+    int retryLimit() const { return m_retryLimit; }
+    int retryDelayMs() const { return m_retryDelayMs; }
+
     void setLogDirectory(const QString &directory) { m_logDirectory = directory; }
     QString logPath() const { return m_log.path(); }
     QString stopReason() const { return m_stopReason; }
@@ -69,7 +75,8 @@ private:
     int received() const { return int(m_savedPaths.size()); }
     QString failureText() const;
     NumberResult numberResult(NumberResult::Status status) const;
-    void fail(Failure failure, const QString &message, bool stopBatch = false);
+    bool retry(Failure failure, const QString &reason);
+    void fail(Failure failure, const QString &reason, bool stopBatch = false, bool permanent = false);
     void complete(NumberResult::Status status, const QString &message, Failure failure = Failure::None);
     void finish(bool cancelled);
 
@@ -86,7 +93,9 @@ private:
     RunLog m_log;
     QString m_logDirectory;
     QString m_stopReason;
-    QTimer m_timer;
+    int m_retryLimit = 10;
+    int m_retryDelayMs = 60000;
+    QTimer m_timer; // starts the next request, also after the rest before a retry
     QElapsedTimer m_lastRequest;
     QDir m_directory;
     QStringList m_pending;
@@ -101,6 +110,7 @@ private:
     QUrl m_download;          // empty while the app is still searching
     int m_page = 1;
     int m_file = 0;           // which of m_matches is being fetched
+    int m_retries = 0;        // retries of the request in progress
     QStringList m_savedPaths; // files this batch saved
     QStringList m_errors;
     Failure m_failure = Failure::None;

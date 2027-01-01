@@ -258,6 +258,7 @@ void OneJavDownloader::nextNumber()
     m_download.clear();
     m_page = 1;
     m_file = 0;
+    m_retries = 0;
     m_savedPaths.clear();
     m_errors.clear();
     m_failure = Failure::None;
@@ -330,7 +331,7 @@ void OneJavDownloader::request()
         {
             abortRequest();
             fail(m_download.isEmpty() ? Failure::PageFormat : Failure::Download,
-                 QStringLiteral("응답 크기 제한(8 MiB) 초과"));
+                 QStringLiteral("응답 크기 제한(8 MiB) 초과"), false, true);
         }
     });
     connect(m_reply, &QNetworkReply::finished, this, [this]()
@@ -366,7 +367,7 @@ void OneJavDownloader::takeResult(const PageResult &result)
     if (!busy())
         return;
     if (result.failure != Failure::None)
-        fail(result.failure, result.error, result.stopBatch);
+        fail(result.failure, result.error, result.stopBatch, result.permanent);
     else if (m_download.isEmpty())
         readSearchPage(result.url, result.body);
     else
@@ -430,6 +431,7 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
             return;
         }
         ++m_page;
+        m_retries = 0;
         m_timer.start(0);
     }
     else if (m_posts.isEmpty())
@@ -447,6 +449,7 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
                     .arg(m_pending.first()).arg(m_matches.size()).arg(posts.join(QStringLiteral(", "))));
         }
         m_download = m_matches.first();
+        m_retries = 0;
         m_timer.start(0);
     }
 }
@@ -629,6 +632,7 @@ void OneJavDownloader::nextFile()
     if (++m_file < m_matches.size())
     {
         m_download = m_matches.at(m_file);
+        m_retries = 0;
         m_timer.start(0);
         return;
     }
@@ -658,8 +662,39 @@ QString OneJavDownloader::failureText() const
     return QStringLiteral("파일 %1개 중 %2개 받음: %3").arg(m_matches.size()).arg(received()).arg(reasons);
 }
 
-void OneJavDownloader::fail(Failure failure, const QString &message, bool stopBatch)
+// Makes the request that failed again after a rest. False: the failure stands.
+bool OneJavDownloader::retry(Failure failure, const QString &reason)
 {
+    // A refusal, a changed page and a full disk would come out the same again.
+    const bool passing = failure == Failure::Connection || failure == Failure::Download
+        || failure == Failure::Engine;
+    // In a Chrome batch the user makes the requests.
+    if (m_chrome || !passing || m_retries >= m_retryLimit)
+        return false;
+    ++m_retries;
+    const QString step = QStringLiteral("%1 · %2초 뒤 다시 시도 (%3/%4)")
+                             .arg(reason, QString::number(m_retryDelayMs / 1000.0),
+                                  QString::number(m_retries), QString::number(m_retryLimit));
+    const int done = m_details.size();
+    const int total = m_details.size() + m_pending.size();
+    log(QStringLiteral("[%1] %2").arg(m_pending.first(), step));
+    if (m_loader)
+    {
+        m_loader->setStatus(QStringLiteral("OneJAV %1/%2 · %3: %4")
+                                .arg(done + 1).arg(total).arg(m_pending.first(), step));
+    }
+    m_timer.start(m_retryDelayMs); // skip() and cancel() stop it
+    // Last, because a slot may cancel the batch.
+    emit progress(done, total, QStringLiteral("OneJAV: %1 · %2").arg(m_pending.first(), step));
+    return true;
+}
+
+void OneJavDownloader::fail(Failure failure, const QString &reason, bool stopBatch, bool permanent)
+{
+    if (!stopBatch && !permanent && retry(failure, reason))
+        return;
+    const QString message = m_retries == 0 ? reason
+        : QStringLiteral("%1 (%2번 다시 시도함)").arg(reason, QString::number(m_retries));
     // The category of the first problem, or of the one that ends the batch.
     if (stopBatch || m_errors.isEmpty())
         m_failure = failure;

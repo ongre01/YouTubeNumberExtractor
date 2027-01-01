@@ -2,6 +2,7 @@
 #include "RunLog.h"
 #include "WebEngineLoader.h"
 
+#include <QLabel>
 #include <QNetworkAccessManager>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -233,10 +234,73 @@ private slots:
         Site site;
         site.set("/search/1234567", challenge());
         OffscreenLoader loader;
-        const auto result = waitFor(loader, [&]() { loader.loadPage(site.url("/search/1234567")); });
+        const auto result = waitFor(loader, [&]() { loader.loadPage(site.url("/search/1234567")); }, 90000);
         QVERIFY2(result && result->failure == Failure::Challenge, qPrintable(loader.text()));
         QVERIFY(result->stopBatch);
-        QCOMPARE(site.hits.value("/search/1234567"), 5);
+        // Eleven chances to pass, then the screen that ends it.
+        QCOMPARE(site.hits.value("/search/1234567"), 12);
+        QVERIFY2(result->error.contains(QStringLiteral("12번")), qPrintable(result->error));
+    }
+
+    void showsWhichChanceTheCheckIsOn()
+    {
+        Site site;
+        site.set("/search/1234567", challenge("0")); // nobody passes it
+        OffscreenLoader loader;
+        loader.loadPage(site.url("/search/1234567"));
+        const auto shown = [&loader]()
+        {
+            QStringList texts;
+            if (loader.window())
+            {
+                const auto labels = loader.window()->findChildren<QLabel *>();
+                for (const QLabel *label : labels)
+                    texts << label->text();
+            }
+            return texts.join('\n');
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(shown().contains(QStringLiteral("(1/11)")), 30000);
+    }
+
+    void triesAgainWhenTheServerDoesNotAnswer()
+    {
+        Site site;
+        site.pages["/search/1234567"] = [](int hit)
+        {
+            Site::Answer answer = page("<a href='/torrent/1234567/download/1/a.torrent'>Download</a>");
+            answer.silent = hit == 1;
+            return answer;
+        };
+        site.set("/torrent/1234567/download/1/a.torrent", attachment(torrent));
+
+        QTemporaryDir folder;
+        QTemporaryDir logs;
+        QVERIFY(folder.isValid() && logs.isValid());
+        QNetworkAccessManager network;
+        OneJavDownloader downloader(network, nullptr, site.url("/"));
+        downloader.setLogDirectory(logs.path());
+        downloader.setRetryPolicy(1, 500);
+        OffscreenLoader loader;
+        loader.setTimeout(3000);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        NumberCandidate candidate;
+        candidate.code = QStringLiteral("1234567");
+        QVector<VideoResult> results(1);
+        results[0].candidates << candidate;
+        QString error;
+        QVERIFY2(downloader.start(results, folder.path(), error, nullptr, &loader), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 60000);
+
+        QVERIFY2(finished.first().at(0).toInt() == 1,
+                 qPrintable(finished.first().at(4).toStringList().join('\n')));
+        QCOMPARE(site.hits.value("/search/1234567"), 2);
+        QFile saved(folder.filePath("a.torrent"));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), torrent);
+        QFile logFile(downloader.logPath());
+        QVERIFY(logFile.open(QIODevice::ReadOnly));
+        const QString log = QString::fromUtf8(logFile.readAll());
+        QVERIFY2(log.contains(QStringLiteral("3초 안에 끝나지 않음 · 0.5초 뒤 다시 시도 (1/1)")), qPrintable(log));
     }
 
     void reportsWhyAPageFailed_data()
@@ -477,6 +541,7 @@ private slots:
         QNetworkAccessManager network;
         OneJavDownloader downloader(network, nullptr, site.url("/", "localhost"));
         downloader.setLogDirectory(logs.path());
+        downloader.setRetryPolicy(1, 0);
         OffscreenLoader loader;
         QSignalSpy finished(&downloader, &OneJavDownloader::finished);
         QVector<VideoResult> results(1);
@@ -493,6 +558,8 @@ private slots:
                  qPrintable(finished.first().at(4).toStringList().join('\n')));
         QCOMPARE(finished.first().at(1).toInt(), 1);
         QCOMPARE(finished.first().at(2).toInt(), 2);
+        QCOMPARE(site.hits.value("/torrent/2222222/download/3/c.torrent"), 2); // one retry
+        QCOMPARE(site.hits.value("/search/3333333"), 1);
         QCOMPARE(QDir(folder.path()).entryList(QDir::Files),
                  QStringList({"a.torrent", "d.torrent", "e.torrent"}));
         QFile saved(folder.filePath("a.torrent"));
