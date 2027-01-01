@@ -20,8 +20,8 @@ struct Entry
 
 struct Report
 {
-    QVector<Entry> received; // every number's files are in the folder
-    QVector<Entry> partial;  // some files are, something is missing
+    QVector<Entry> received; // every number's files were saved
+    QVector<Entry> partial;  // some files were, something is missing
     QVector<Entry> failed;   // no file at all
 };
 

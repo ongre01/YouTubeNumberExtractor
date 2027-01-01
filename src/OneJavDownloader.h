@@ -63,11 +63,10 @@ private:
     void abortRequest();
     void takeResult(const PageResult &result);
     void readSearchPage(const QUrl &pageUrl, const QByteArray &body);
-    void saveTorrent(const QByteArray &body);
+    void saveTorrent(const QByteArray &body, const QString &name);
     void nextFile();
     QUrl searchUrl() const;
-    QString filePath() const;
-    int received() const { return int(m_savedPaths.size()) + m_found; }
+    int received() const { return int(m_savedPaths.size()); }
     QString failureText() const;
     NumberResult numberResult(NumberResult::Status status) const;
     void fail(Failure failure, const QString &message, bool stopBatch = false);
@@ -103,7 +102,6 @@ private:
     int m_page = 1;
     int m_file = 0;           // which of m_matches is being fetched
     QStringList m_savedPaths; // files this batch saved
-    int m_found = 0;          // files that were already there
     QStringList m_errors;
     Failure m_failure = Failure::None;
 };

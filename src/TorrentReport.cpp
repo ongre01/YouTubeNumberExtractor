@@ -13,7 +13,6 @@ QString describe(const NumberResult &result)
     switch (result.status)
     {
     case NumberResult::Status::Saved: text = QStringLiteral("저장"); break;
-    case NumberResult::Status::Existing: text = QStringLiteral("이미 있음"); break;
     case NumberResult::Status::NoLink: return QStringLiteral("링크 없음");
     case NumberResult::Status::Skipped: text = QStringLiteral("건너뜀"); break;
     case NumberResult::Status::Failed: text = QStringLiteral("실패 - ") + result.error; break;

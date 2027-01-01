@@ -141,6 +141,33 @@ QStringList numbersIn(const QString &text)
     numbers.removeDuplicates();
     return numbers;
 }
+
+// The name Chrome saved a download under, without the " (1)" it adds when its own
+// folder already has a file of that name.
+QString withoutCopyMark(QString name)
+{
+    static const QRegularExpression mark(QStringLiteral(R"( \([0-9]{1,3}\)(?=(?:\.[^.]*)?\z))"));
+    return name.remove(mark);
+}
+
+// Where a download of that name goes: always inside the folder, always a .torrent,
+// and numbered _(2), _(3)... when the folder already has the name.
+QString freePath(const QDir &directory, QString name)
+{
+    // Separators and the other characters Windows does not allow in a file name.
+    static const QRegularExpression unsafe(QStringLiteral(R"([\x00-\x1F<>:"/\\|?*])"));
+    name.replace(unsafe, QStringLiteral("_"));
+    if (!name.endsWith(QStringLiteral(".torrent"), Qt::CaseInsensitive))
+        name += QStringLiteral(".torrent");
+    const QFileInfo parts(name);
+    QString path = directory.filePath(name);
+    for (int copy = 2; QFileInfo::exists(path); ++copy)
+    {
+        path = directory.filePath(QStringLiteral("%1_(%2).%3")
+                                      .arg(parts.completeBaseName(), QString::number(copy), parts.suffix()));
+    }
+    return path;
+}
 }
 
 OneJavDownloader::OneJavDownloader(QNetworkAccessManager &network, QObject *parent, const QUrl &site)
@@ -232,7 +259,6 @@ void OneJavDownloader::nextNumber()
     m_page = 1;
     m_file = 0;
     m_savedPaths.clear();
-    m_found = 0;
     m_errors.clear();
     m_failure = Failure::None;
     // The window shows the number that its skip button applies to, also while waiting.
@@ -252,26 +278,8 @@ QUrl OneJavDownloader::searchUrl() const
     return url;
 }
 
-QString OneJavDownloader::filePath() const
-{
-    // One file keeps the plain name; several files of a number are numbered.
-    QString name = m_pending.first();
-    if (!m_download.isEmpty() && m_matches.size() > 1)
-        name += QStringLiteral("_%1").arg(m_file + 1);
-    return m_directory.filePath(name + QStringLiteral(".torrent"));
-}
-
 void OneJavDownloader::request()
 {
-    if (QFileInfo::exists(filePath()))
-    {
-        ++m_found;
-        if (m_download.isEmpty())
-            complete(NumberResult::Status::Existing, QStringLiteral("이미 파일이 있어 건너뜀"));
-        else
-            nextFile();
-        return;
-    }
     const qint64 wait = m_lastRequest.isValid() ? requestIntervalMs - m_lastRequest.elapsed() : 0;
     if (wait > 0)
     {
@@ -362,7 +370,7 @@ void OneJavDownloader::takeResult(const PageResult &result)
     else if (m_download.isEmpty())
         readSearchPage(result.url, result.body);
     else
-        saveTorrent(result.body);
+        saveTorrent(result.body, m_download.fileName()); // the name the site's link gives
 }
 
 void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &body)
@@ -531,7 +539,7 @@ void OneJavDownloader::takeFile(const QString &path)
     }
     if (!file.remove())
         m_ignored << name;
-    saveTorrent(body);
+    saveTorrent(body, withoutCopyMark(name));
 }
 
 void OneJavDownloader::acceptFile()
@@ -547,9 +555,10 @@ void OneJavDownloader::acceptFile()
     const QByteArray body = file.read(maxResponseBytes + 1);
     file.close();
     file.remove();
+    const QString name = withoutCopyMark(QFileInfo(m_held).fileName());
     m_held.clear();
     log(QStringLiteral("[%1] 사용자가 품번이 다른 파일의 저장을 선택").arg(m_pending.first()));
-    saveTorrent(body);
+    saveTorrent(body, name);
 }
 
 void OneJavDownloader::skip()
@@ -588,22 +597,23 @@ void OneJavDownloader::log(const QString &message)
     m_log.write(message);
 }
 
-void OneJavDownloader::saveTorrent(const QByteArray &body)
+void OneJavDownloader::saveTorrent(const QByteArray &body, const QString &name)
 {
     if (!isTorrent(body))
     {
         fail(Failure::Download, QStringLiteral("유효한 .torrent 응답이 아님"));
         return;
     }
-    // Publish a complete file without overwriting a file created during the transfer.
+    // Publish a complete file without overwriting a file that is already there.
+    const QString path = freePath(m_directory, name);
     QTemporaryFile file(m_directory.filePath(QStringLiteral(".onejav-XXXXXX")));
-    if (!file.open() || file.write(body) != body.size() || !file.flush() || !file.rename(filePath()))
+    if (!file.open() || file.write(body) != body.size() || !file.flush() || !file.rename(path))
     {
         fail(Failure::Save, QStringLiteral("저장 실패: %1").arg(file.errorString()));
         return;
     }
     file.setAutoRemove(false);
-    m_savedPaths << filePath(); // before nextFile() moves on
+    m_savedPaths << path;
     if (m_matches.size() > 1)
     {
         log(QStringLiteral("[%1] 파일 %2/%3 저장: %4")
@@ -627,13 +637,6 @@ void OneJavDownloader::nextFile()
         complete(NumberResult::Status::Failed, failureText(), m_failure);
         return;
     }
-    if (m_savedPaths.isEmpty())
-    {
-        complete(NumberResult::Status::Existing, m_matches.size() < 2
-                     ? QStringLiteral("이미 파일이 있어 건너뜀")
-                     : QStringLiteral("파일 %1개가 이미 있어 건너뜀").arg(m_found));
-        return;
-    }
     QString message;
     if (m_matches.size() < 2)
         message = QStringLiteral("저장 완료: %1").arg(QDir::toNativeSeparators(m_savedPaths.first()));
@@ -643,8 +646,6 @@ void OneJavDownloader::nextFile()
         for (const QString &path : std::as_const(m_savedPaths))
             names << QFileInfo(path).fileName();
         message = QStringLiteral("저장 완료: 파일 %1개 (%2)").arg(names.size()).arg(names.join(QStringLiteral(", ")));
-        if (m_found > 0)
-            message += QStringLiteral(", %1개는 이미 있음").arg(m_found);
     }
     complete(NumberResult::Status::Saved, message);
 }

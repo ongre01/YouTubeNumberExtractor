@@ -919,8 +919,8 @@ bool MainWindow::askDownloadMethod(const QString &directory, DownloadMethod &met
     };
     addText(QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
                            "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
-                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n"
-                           "한 품번에 파일이 여러 개면 <번호>_1, <번호>_2로 모두 저장합니다(Chrome 반자동은 품번당 1개).")
+                           "저장 위치: %1\n원본 파일 이름으로 저장하며, 같은 이름이 있으면 _(2), _(3)을 붙여 다시 받습니다.\n"
+                           "한 품번에 파일이 여러 개면 모두 저장합니다(Chrome 반자동은 품번당 1개).")
                 .arg(QDir::toNativeSeparators(directory)), 0);
     QList<QRadioButton *> buttons;
     for (const Choice &choice : std::as_const(choices))

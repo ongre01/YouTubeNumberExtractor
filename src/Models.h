@@ -39,7 +39,6 @@ struct NumberResult
     enum class Status
     {
         Saved,    // the batch saved its files
-        Existing, // every file was already in the folder
         NoLink,   // the site has no download for the number
         Skipped,  // the user skipped it
         Failed,   // a file did not arrive or could not be saved
@@ -48,11 +47,11 @@ struct NumberResult
 
     QString number;
     Status status = Status::NotRun;
-    int files = 0;    // files of the number that are in the folder
+    int files = 0;    // files of the number that the batch saved
     int expected = 0; // files the site lists for it; 0 when the app does not know
     QString error;    // why files of the number failed
 
-    bool done() const { return status == Status::Saved || status == Status::Existing; }
+    bool done() const { return status == Status::Saved; }
 };
 
 // A candidate code without its optional trailing underscore.

@@ -325,14 +325,16 @@ private slots:
     {
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
-        QFile existing(temp.filePath("87654321.torrent"));
+        QFile existing(temp.filePath("test.torrent"));
         QVERIFY(existing.open(QIODevice::WriteOnly));
         QCOMPARE(existing.write("original"), 8);
         existing.close();
 
         TestNetwork network;
+        const QUrl none("https://onejav.com/search/87654321");
         const QUrl search("https://onejav.com/search/0012345");
         const QUrl download("https://onejav.com/torrent/fc2ppv0012345/download/42/test.torrent");
+        network.responses[none] = {200, "<a href='/torrent/17654321/download/3/c.torrent'>not exact</a>"};
         network.responses[search] = {200,
             "<a href='/torrent/fc2ppv00123456/download/1/longer.torrent'>longer</a>"
             "<a href='/torrent/other/download/0012345/0012345.torrent'>wrong ID</a>"
@@ -350,11 +352,11 @@ private slots:
         QVERIFY(!error.isEmpty());
         QVERIFY2(downloader.start({noCandidates, fromComment("87654321\n0012345_"),
                                    fromComment("87654321\n0012345")}, temp.path(), error), qPrintable(error));
-        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 6000);
-        QCOMPARE(network.requests, QList<QUrl>({search, download}));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 8000);
+        QCOMPARE(network.requests, QList<QUrl>({none, search, download}));
         QCOMPARE(finished.first().at(0).toInt(), 1);
         QCOMPARE(finished.first().at(1).toInt(), 1);
-        QFile saved(temp.filePath("0012345.torrent"));
+        QFile saved(temp.filePath("test_(2).torrent"));
         QVERIFY(saved.open(QIODevice::ReadOnly));
         QCOMPARE(saved.readAll(), torrent);
         QVERIFY(existing.open(QIODevice::ReadOnly));
@@ -389,7 +391,7 @@ private slots:
         QCOMPARE(finished.first().at(0).toInt(), 0); // a file of the number is missing
         QCOMPARE(finished.first().at(1).toInt(), 1);
         QCOMPARE(finished.first().at(2).toInt(), 1);
-        QCOMPARE(QDir(temp.path()).entryList(QDir::Files), QStringList{"12345678_1.torrent"});
+        QCOMPARE(QDir(temp.path()).entryList(QDir::Files), QStringList{"a.torrent"});
         auto numbers = downloader.numberResults();
         QCOMPARE(numbers.size(), 2);
         QCOMPARE(numbers.at(0).number, QString("12345678"));
@@ -398,14 +400,18 @@ private slots:
         QCOMPARE(numbers.at(0).expected, 2);
         QVERIFY(numbers.at(1).status == NumberResult::Status::NoLink);
 
-        // The next batch asks only for the file that is missing.
+        // The next batch takes every file again and leaves the earlier one alone.
+        network.responses[one] = {200, torrentNamed("a again")};
         network.responses[two] = {200, torrentNamed("b")};
         network.requests.clear();
         QVERIFY2(downloader.start(videos, temp.path(), error), qPrintable(error));
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 15000);
-        QCOMPARE(network.requests, QList<QUrl>({first, second, two, next}));
-        QCOMPARE(readFile(temp.filePath("12345678_1.torrent")), torrentNamed("a"));
-        QCOMPARE(readFile(temp.filePath("12345678_2.torrent")), torrentNamed("b"));
+        QCOMPARE(network.requests, QList<QUrl>({first, second, one, two, next}));
+        QCOMPARE(QDir(temp.path()).entryList(QDir::Files),
+                 QStringList({"a.torrent", "a_(2).torrent", "b.torrent"}));
+        QCOMPARE(readFile(temp.filePath("a.torrent")), torrentNamed("a"));
+        QCOMPARE(readFile(temp.filePath("a_(2).torrent")), torrentNamed("a again"));
+        QCOMPARE(readFile(temp.filePath("b.torrent")), torrentNamed("b"));
         numbers = downloader.numberResults();
         QCOMPARE(numbers.size(), 2);
         QVERIFY(numbers.at(0).status == NumberResult::Status::Saved);
@@ -434,18 +440,19 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
         QCOMPARE(network.requests, QList<QUrl>({search, base, extra}));
         QCOMPARE(finished.first().at(0).toInt(), 1);
-        QCOMPARE(QDir(temp.path()).entryList(QDir::Files),
-                 QStringList({"3116506_1.torrent", "3116506_2.torrent"}));
-        QCOMPARE(readFile(temp.filePath("3116506_1.torrent")), torrentNamed("a"));
-        QCOMPARE(readFile(temp.filePath("3116506_2.torrent")), torrentNamed("b"));
+        QCOMPARE(QDir(temp.path()).entryList(QDir::Files), QStringList({"a.torrent", "b.torrent"}));
+        QCOMPARE(readFile(temp.filePath("a.torrent")), torrentNamed("a"));
+        QCOMPARE(readFile(temp.filePath("b.torrent")), torrentNamed("b"));
 
-        // With both files there, the search is read and nothing is downloaded again.
+        // Both files being there does not stop another batch from taking them.
         network.requests.clear();
         QVERIFY2(downloader.start({fromComment("3116506")}, temp.path(), error), qPrintable(error));
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 10000);
-        QCOMPARE(network.requests, QList<QUrl>({search}));
-        QCOMPARE(finished.at(1).at(1).toInt(), 1);
-        QVERIFY(downloader.numberResults().at(0).status == NumberResult::Status::Existing);
+        QCOMPARE(network.requests, QList<QUrl>({search, base, extra}));
+        QCOMPARE(QDir(temp.path()).entryList(QDir::Files),
+                 QStringList({"a.torrent", "a_(2).torrent", "b.torrent", "b_(2).torrent"}));
+        QCOMPARE(finished.at(1).at(0).toInt(), 1);
+        QVERIFY(downloader.numberResults().at(0).status == NumberResult::Status::Saved);
         QCOMPARE(downloader.numberResults().at(0).files, 2);
     }
 
@@ -494,7 +501,7 @@ private slots:
         QVERIFY(downloader.start({fromComment("1111111\n2222222")}, temp.path(), error, nullptr, &loader));
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 15000);
 
-        QCOMPARE(QDir(temp.path()).entryList(QDir::Files), QStringList{"1111111_1.torrent"});
+        QCOMPARE(QDir(temp.path()).entryList(QDir::Files), QStringList{"a.torrent"});
         const auto numbers = downloader.numberResults();
         QCOMPARE(numbers.size(), 2);
         QCOMPARE(numbers.at(0).files, 1);
@@ -548,7 +555,7 @@ private slots:
         videos << invalid;
 
         const auto report = TorrentReport::build(videos, {
-            number("1000001", Status::Saved, 1), number("1000002", Status::Existing, 1),
+            number("1000001", Status::Saved, 1), number("1000002", Status::Saved, 1),
             number("1000003", Status::NoLink, 0), number("1000004", Status::Failed, 1, 2, "denied"),
             number("1000005", Status::NotRun, 0)});
 
@@ -565,7 +572,7 @@ private slots:
         QCOMPARE(keys(report.failed), QStringList({"ggggggggggg", "not a url", "ddddddddddd", "eeeeeeeeeee"}));
         QCOMPARE(report.received.size() + report.partial.size() + report.failed.size(), videos.size());
         QCOMPARE(report.received.at(1).notes,
-                 QStringList({QStringLiteral("1000002: 이미 있음"), QStringLiteral("1000001: 저장")}));
+                 QStringList({QStringLiteral("1000002: 저장"), QStringLiteral("1000001: 저장")}));
         QCOMPARE(report.partial.first().notes,
                  QStringList{QStringLiteral("1000004: 실패 - denied (파일 2개 중 1개 받음)")});
         QCOMPARE(report.partial.at(1).notes,
@@ -589,6 +596,43 @@ private slots:
         QCOMPARE(TorrentReport::withoutLines(box, {TorrentReport::lineKey("not a url")}),
                  QString(box).remove("  not a url \n"));
         QCOMPARE(TorrentReport::withoutLines(box, {}), box);
+    }
+
+    void numbersATakenNameAndKeepsEveryFileInTheFolder()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString folder = temp.filePath("downloads");
+        const QString search = "https://onejav.com/search/";
+        const QString torrent = "https://onejav.com/torrent/";
+        // Two numbers whose files have one name, and a name that points out of the folder.
+        const QString first = "1111111/download/1/a%252.torrent";
+        const QString second = "2222222/download/2/a%252.torrent";
+        const QString outside = "3333333/download/3/..%5C..%5Cx%3Ay.torrent";
+        FakeLoader loader;
+        loader.answer(search + "1111111", "<a href='/torrent/" + first.toLatin1() + "'>a</a>");
+        loader.answer(search + "2222222", "<a href='/torrent/" + second.toLatin1() + "'>a</a>");
+        loader.answer(search + "3333333", "<a href='/torrent/" + outside.toLatin1() + "'>x</a>");
+        loader.answer(torrent + first, torrentNamed("first"));
+        loader.answer(torrent + second, torrentNamed("second"));
+        loader.answer(torrent + outside, torrentNamed("third"));
+        TestNetwork network;
+        OneJavDownloader downloader(network);
+        QSignalSpy finished(&downloader, &OneJavDownloader::finished);
+        QString error;
+        QVERIFY(downloader.start({fromComment("1111111\n2222222\n3333333")}, folder, error, nullptr, &loader));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 20000);
+        QCOMPARE(finished.first().at(0).toInt(), 3);
+        // QDir::Hidden: a name that starts with a dot is hidden outside Windows.
+        QCOMPARE(QDir(folder).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({".._.._x_y.torrent", "a%2.torrent", "a%2_(2).torrent"}));
+        QVERIFY(QDir(temp.path()).entryList(QDir::Files | QDir::Hidden).isEmpty());
+        QCOMPARE(readFile(folder + "/a%2.torrent"), torrentNamed("first"));
+        QCOMPARE(readFile(folder + "/a%2_(2).torrent"), torrentNamed("second"));
+
+        QVERIFY(downloader.start({fromComment("1111111")}, folder, error, nullptr, &loader));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 10000);
+        QCOMPARE(readFile(folder + "/a%2_(3).torrent"), torrentNamed("first"));
     }
 
     void rejectsTruncatedMetadataAndStopsAtRateLimit()
@@ -618,7 +662,7 @@ private slots:
     {
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
-        QFile existing(temp.filePath("87654321.torrent"));
+        QFile existing(temp.filePath("onejav.com_fc2ppv0012345.torrent"));
         QVERIFY(existing.open(QIODevice::WriteOnly));
         QCOMPARE(existing.write("original"), 8);
         existing.close();
@@ -636,13 +680,13 @@ private slots:
                 chrome.drop("onejav.com_fc2ppv0012345.torrent", first);
             }
             else
-                chrome.drop("download.torrent", second);
+                chrome.drop("download (1)", second);
         };
         OneJavDownloader downloader(network);
         QSignalSpy finished(&downloader, &OneJavDownloader::finished);
         QSignalSpy steps(&downloader, &OneJavDownloader::manualStep);
         QString error;
-        QVERIFY2(downloader.start({fromComment("87654321\n0012345_\n1234567")}, temp.path(), error, &chrome),
+        QVERIFY2(downloader.start({fromComment("0012345_\n1234567")}, temp.path(), error, &chrome),
                  qPrintable(error));
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
         QCOMPARE(chrome.opened, QList<QUrl>({QUrl("https://onejav.com/search/0012345"),
@@ -650,14 +694,14 @@ private slots:
         QVERIFY(chrome.openedAt.at(1) - chrome.openedAt.at(0) >= 2000);
         QCOMPARE(steps.size(), 2);
         QCOMPARE(finished.first().at(0).toInt(), 2);
-        QCOMPARE(finished.first().at(1).toInt(), 1);
+        QCOMPARE(finished.first().at(1).toInt(), 0);
         QCOMPARE(finished.first().at(2).toInt(), 0);
-        QCOMPARE(readFile(temp.filePath("0012345.torrent")), first);
-        QCOMPARE(readFile(temp.filePath("1234567.torrent")), second);
-        QCOMPARE(readFile(temp.filePath("87654321.torrent")), QByteArray("original"));
+        QCOMPARE(readFile(temp.filePath("onejav.com_fc2ppv0012345_(2).torrent")), first);
+        QCOMPARE(readFile(temp.filePath("download.torrent")), second);
+        QCOMPARE(readFile(temp.filePath("onejav.com_fc2ppv0012345.torrent")), QByteArray("original"));
         QCOMPARE(chrome.closeCount, 1);
         QVERIFY(QFile::exists(chrome.folder.filePath("unfinished.torrent.crdownload")));
-        QVERIFY(!QFile::exists(chrome.folder.filePath("download.torrent")));
+        QVERIFY(!QFile::exists(chrome.folder.filePath("download (1)")));
         QVERIFY(network.requests.isEmpty());
     }
 
@@ -682,14 +726,18 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(notices.size(), 2, 5000);
         QCOMPARE(notices.at(1).at(1).toBool(), true);
         QVERIFY(notices.at(1).at(0).toString().contains("7654321"));
-        QVERIFY(!QFile::exists(temp.filePath("1234567.torrent")));
+        QVERIFY(QDir(temp.path()).isEmpty());
         QTest::qWait(1200); // A held file is not reported twice.
         QCOMPARE(notices.size(), 2);
 
+        // Downloading it again gives Chrome's marked name.
+        chrome.drop("other (1).torrent", other);
+        QTRY_COMPARE_WITH_TIMEOUT(notices.size(), 3, 5000);
         downloader.acceptFile();
         QCOMPARE(finished.size(), 1);
         QCOMPARE(finished.first().at(0).toInt(), 1);
-        QCOMPARE(readFile(temp.filePath("1234567.torrent")), other);
+        QCOMPARE(QDir(temp.path()).entryList(QDir::Files), QStringList{"other.torrent"});
+        QCOMPARE(readFile(temp.filePath("other.torrent")), other);
     }
 
     void semiAutomaticSkipsReopensAndCancels()
@@ -796,7 +844,7 @@ private slots:
                     QByteArray headers = "Content-Type: text/html\r\n";
                     QByteArray body;
                     if (path.startsWith("/search/"))
-                        body = "<a id='d' href='/torrent/" + number + "/download/1/" + number
+                        body = "<a id='d' href='/torrent/" + number + "/download/1/onejav.com_fc2ppv" + number
                              + ".torrent'>Download</a><script>document.getElementById('d').click()</script>";
                     else if (path.startsWith("/torrent/"))
                     {
@@ -831,8 +879,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 60000);
         QVERIFY2(finished.first().at(0).toInt() == 2,
                  qPrintable(finished.first().at(4).toStringList().join(" / ")));
-        QCOMPARE(readFile(temp.filePath("1234567.torrent")), torrentNamed("1234567"));
-        QCOMPARE(readFile(temp.filePath("7654321.torrent")), torrentNamed("7654321"));
+        QCOMPARE(readFile(temp.filePath("onejav.com_fc2ppv1234567.torrent")), torrentNamed("1234567"));
+        QCOMPARE(readFile(temp.filePath("onejav.com_fc2ppv7654321.torrent")), torrentNamed("7654321"));
         QVERIFY(paths.contains("/search/1234567") && paths.contains("/search/7654321"));
         QVERIFY(!profile.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(profile), 20000);
@@ -870,9 +918,9 @@ private slots:
         QCOMPARE(finished.first().at(0).toInt(), 2);
         QCOMPARE(finished.first().at(1).toInt(), 1);
         QCOMPARE(finished.first().at(2).toInt(), 0);
-        QCOMPARE(readFile(temp.filePath("0012345.torrent")), torrentNamed("0012345"));
-        QCOMPARE(readFile(temp.filePath("12345678_1.torrent")), torrentNamed("other"));
-        QCOMPARE(readFile(temp.filePath("12345678_2.torrent")), torrentNamed("12345678"));
+        QCOMPARE(readFile(temp.filePath("test.torrent")), torrentNamed("0012345"));
+        QCOMPARE(readFile(temp.filePath("a.torrent")), torrentNamed("other"));
+        QCOMPARE(readFile(temp.filePath("b.torrent")), torrentNamed("12345678"));
         QCOMPARE(loader.closeCount, 1);
         QCOMPARE(network.requests.size(), 0);
         QVERIFY(loader.statuses.join('\n').contains(QStringLiteral("OneJAV 2/3 · 7654321")));

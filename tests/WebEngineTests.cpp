@@ -494,8 +494,8 @@ private slots:
         QCOMPARE(finished.first().at(1).toInt(), 1);
         QCOMPARE(finished.first().at(2).toInt(), 2);
         QCOMPARE(QDir(folder.path()).entryList(QDir::Files),
-                 QStringList({"1234567.torrent", "4444444_1.torrent", "4444444_2.torrent"}));
-        QFile saved(folder.filePath("1234567.torrent"));
+                 QStringList({"a.torrent", "d.torrent", "e.torrent"}));
+        QFile saved(folder.filePath("a.torrent"));
         QVERIFY(saved.open(QIODevice::ReadOnly));
         QCOMPARE(saved.readAll(), torrent);
         QVERIFY(!loader.window());
