@@ -466,6 +466,10 @@ private slots:
         site.set("/search/2222222", page("<a href='/torrent/2222222/download/3/c.torrent'>c</a>"));
         site.set("/torrent/2222222/download/3/c.torrent", page("Access denied"));
         site.set("/search/3333333", page("denied", 403));
+        site.set("/search/4444444", page("<a href='/torrent/fc2-ppv-4444444/download/4/d.torrent'>d</a>"
+                                         "<a href='/torrent/fc2-ppv-4444444_2/download/5/e.torrent'>e</a>"));
+        site.set("/torrent/fc2-ppv-4444444/download/4/d.torrent", attachment(torrent));
+        site.set("/torrent/fc2-ppv-4444444_2/download/5/e.torrent", attachment(torrent));
 
         QTemporaryDir folder;
         QTemporaryDir logs;
@@ -476,7 +480,7 @@ private slots:
         OffscreenLoader loader;
         QSignalSpy finished(&downloader, &OneJavDownloader::finished);
         QVector<VideoResult> results(1);
-        for (const char *number : {"1234567", "7654321", "2222222", "3333333"})
+        for (const char *number : {"1234567", "7654321", "2222222", "3333333", "4444444"})
         {
             NumberCandidate candidate;
             candidate.code = QString::fromLatin1(number);
@@ -485,11 +489,12 @@ private slots:
         QString error;
         QVERIFY2(downloader.start(results, folder.path(), error, nullptr, &loader), qPrintable(error));
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 90000);
-        QVERIFY2(finished.first().at(0).toInt() == 1,
+        QVERIFY2(finished.first().at(0).toInt() == 2,
                  qPrintable(finished.first().at(4).toStringList().join('\n')));
         QCOMPARE(finished.first().at(1).toInt(), 1);
         QCOMPARE(finished.first().at(2).toInt(), 2);
-        QCOMPARE(QDir(folder.path()).entryList(QDir::Files), QStringList{"1234567.torrent"});
+        QCOMPARE(QDir(folder.path()).entryList(QDir::Files),
+                 QStringList({"1234567.torrent", "4444444_1.torrent", "4444444_2.torrent"}));
         QFile saved(folder.filePath("1234567.torrent"));
         QVERIFY(saved.open(QIODevice::ReadOnly));
         QCOMPARE(saved.readAll(), torrent);
@@ -501,6 +506,7 @@ private slots:
                  QStringLiteral("방식 내장 브라우저"), QStringLiteral("접속 확인 통과"),
                  QStringLiteral("넘김: http://file.localhost"), QStringLiteral("다운로드 완료"),
                  QStringLiteral("1234567: 저장 완료"), QStringLiteral("작업 완료"),
+                 QStringLiteral("4444444: 저장 완료: 파일 2개"),
                  QStringLiteral("실패 분류: 사이트 차단 1건, 다운로드 실패 1건")})
             QVERIFY2(log.contains(expected), qPrintable(expected + '\n' + log));
     }

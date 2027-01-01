@@ -192,6 +192,7 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
     m_directory = QDir(directory);
     m_pending = numbers;
     m_details.clear();
+    m_numbers.clear();
     m_saved = m_failed = 0;
     m_failures.clear();
     m_stopReason.clear();
@@ -225,9 +226,15 @@ bool OneJavDownloader::start(const QVector<VideoResult> &results, const QString 
 
 void OneJavDownloader::nextNumber()
 {
+    m_posts.clear();
     m_matches.clear();
     m_download.clear();
     m_page = 1;
+    m_file = 0;
+    m_savedPaths.clear();
+    m_found = 0;
+    m_errors.clear();
+    m_failure = Failure::None;
     // The window shows the number that its skip button applies to, also while waiting.
     if (m_loader)
         m_loader->setStatus(QStringLiteral("OneJAV %1/%2 · %3: 대기 중")
@@ -247,14 +254,22 @@ QUrl OneJavDownloader::searchUrl() const
 
 QString OneJavDownloader::filePath() const
 {
-    return m_directory.filePath(m_pending.first() + QStringLiteral(".torrent"));
+    // One file keeps the plain name; several files of a number are numbered.
+    QString name = m_pending.first();
+    if (!m_download.isEmpty() && m_matches.size() > 1)
+        name += QStringLiteral("_%1").arg(m_file + 1);
+    return m_directory.filePath(name + QStringLiteral(".torrent"));
 }
 
 void OneJavDownloader::request()
 {
     if (QFileInfo::exists(filePath()))
     {
-        complete(Outcome::Skipped, QStringLiteral("이미 파일이 있어 건너뜀"));
+        ++m_found;
+        if (m_download.isEmpty())
+            complete(NumberResult::Status::Existing, QStringLiteral("이미 파일이 있어 건너뜀"));
+        else
+            nextFile();
         return;
     }
     const qint64 wait = m_lastRequest.isValid() ? requestIntervalMs - m_lastRequest.elapsed() : 0;
@@ -271,8 +286,10 @@ void OneJavDownloader::request()
     }
 
     const QUrl url = m_download.isEmpty() ? searchUrl() : m_download;
-    const QString step = m_download.isEmpty() ? QStringLiteral("검색 중 (%1페이지)").arg(m_page)
-                                              : QStringLiteral(".torrent 다운로드 중");
+    QString step = m_download.isEmpty() ? QStringLiteral("검색 중 (%1페이지)").arg(m_page)
+                                        : QStringLiteral(".torrent 다운로드 중");
+    if (!m_download.isEmpty() && m_matches.size() > 1)
+        step += QStringLiteral(" (%1/%2)").arg(m_file + 1).arg(m_matches.size());
     const int done = m_details.size();
     const int total = m_details.size() + m_pending.size();
     const QString description = QStringLiteral("OneJAV: %1 · %2").arg(m_pending.first(), step);
@@ -354,7 +371,7 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
         QStringLiteral(R"(<a\b[^>]*?\shref\s*=\s*(["'])([^"'<>]+)\1)"),
         QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression downloadPath(
-        QStringLiteral(R"(^/torrent/([^/]+)/download/[0-9]+/[^/]+\.torrent$)"),
+        QStringLiteral(R"(^/torrent/([^/]+)/download/[0-9]+/([^/]+\.torrent)$)"),
         QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression number(QStringLiteral("(?<![0-9])([0-9]{7,8})(?![0-9])"));
 
@@ -384,14 +401,19 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
         if (!match.hasMatch())
             continue;
         downloads.insert(url);
-        QString slug = match.captured(1);
-        if (slug.startsWith("fc2", Qt::CaseInsensitive))
+        const QString post = match.captured(1).toLower();
+        QString slug = post;
+        if (slug.startsWith(QStringLiteral("fc2")))
             slug.remove(0, 3);
-        if (number.match(slug).captured(1) == m_pending.first() && !m_matches.contains(url))
-            m_matches.append(url);
+        if (number.match(slug).captured(1) != m_pending.first())
+            continue;
+        // The download ID changes between requests; the post and file names do not.
+        const std::pair<QString, QString> key{post, match.captured(2).toLower()};
+        if (!m_posts.contains(key))
+            m_posts.insert(key, url);
     }
     log(QStringLiteral("[%1] 검색 결과 %2페이지: 다운로드 링크 %3개, 품번 일치 누적 %4개")
-            .arg(m_pending.first()).arg(m_page).arg(downloads.size()).arg(m_matches.size()));
+            .arg(m_pending.first()).arg(m_page).arg(downloads.size()).arg(m_posts.size()));
     if (hasNext)
     {
         if (m_page == maxSearchPages)
@@ -402,37 +424,23 @@ void OneJavDownloader::readSearchPage(const QUrl &pageUrl, const QByteArray &bod
         ++m_page;
         m_timer.start(0);
     }
-    else if (m_matches.isEmpty())
-        complete(Outcome::Skipped, QStringLiteral("품번이 일치하는 다운로드 링크 없음"));
-    else if (m_matches.size() == 1)
-        choose(0);
+    else if (m_posts.isEmpty())
+        complete(NumberResult::Status::NoLink, QStringLiteral("품번이 일치하는 다운로드 링크 없음"));
     else
     {
-        QStringList choices;
-        for (int i = 0; i < m_matches.size(); ++i)
-            choices << QStringLiteral("[%1] %2").arg(i + 1).arg(m_matches.at(i).path());
-        if (m_loader)
-            m_loader->setStatus(QStringLiteral("%1: 앱의 선택창에서 받을 파일을 고르세요.").arg(m_pending.first()));
-        emit selectionRequired(m_pending.first(), choices);
+        // Every matching file is fetched, in the order of the post names.
+        m_matches = m_posts.values();
+        if (m_matches.size() > 1)
+        {
+            QStringList posts;
+            for (const auto &key : m_posts.keys())
+                posts << key.first;
+            log(QStringLiteral("[%1] 일치하는 파일 %2개를 모두 받음: %3")
+                    .arg(m_pending.first()).arg(m_matches.size()).arg(posts.join(QStringLiteral(", "))));
+        }
+        m_download = m_matches.first();
+        m_timer.start(0);
     }
-}
-
-void OneJavDownloader::choose(int index)
-{
-    if (!busy())
-        return;
-    if (index < 0)
-    {
-        complete(Outcome::Skipped, QStringLiteral("사용자가 선택을 건너뜀"));
-        return;
-    }
-    if (index >= m_matches.size())
-    {
-        complete(Outcome::Failed, QStringLiteral("선택한 검색 결과가 유효하지 않음"));
-        return;
-    }
-    m_download = m_matches.at(index);
-    m_timer.start(0);
 }
 
 void OneJavDownloader::openSearchPage()
@@ -553,7 +561,10 @@ void OneJavDownloader::skip()
         m_timer.stop();
         m_loader->abort();
     }
-    complete(Outcome::Skipped, QStringLiteral("사용자가 건너뜀"));
+    QString message = QStringLiteral("사용자가 건너뜀");
+    if (!m_download.isEmpty() && m_matches.size() > 1)
+        message += QStringLiteral(" (파일 %1개 중 %2개 받음)").arg(m_matches.size()).arg(received());
+    complete(NumberResult::Status::Skipped, message);
 }
 
 void OneJavDownloader::reopen()
@@ -592,31 +603,110 @@ void OneJavDownloader::saveTorrent(const QByteArray &body)
         return;
     }
     file.setAutoRemove(false);
-    complete(Outcome::Saved, QStringLiteral("저장 완료: %1").arg(QDir::toNativeSeparators(filePath())));
+    m_savedPaths << filePath(); // before nextFile() moves on
+    if (m_matches.size() > 1)
+    {
+        log(QStringLiteral("[%1] 파일 %2/%3 저장: %4")
+                .arg(m_pending.first()).arg(m_file + 1).arg(m_matches.size())
+                .arg(QDir::toNativeSeparators(m_savedPaths.last())));
+    }
+    nextFile();
+}
+
+// Goes on with the number's next file, or closes the number after its last one.
+void OneJavDownloader::nextFile()
+{
+    if (++m_file < m_matches.size())
+    {
+        m_download = m_matches.at(m_file);
+        m_timer.start(0);
+        return;
+    }
+    if (!m_errors.isEmpty())
+    {
+        complete(NumberResult::Status::Failed, failureText(), m_failure);
+        return;
+    }
+    if (m_savedPaths.isEmpty())
+    {
+        complete(NumberResult::Status::Existing, m_matches.size() < 2
+                     ? QStringLiteral("이미 파일이 있어 건너뜀")
+                     : QStringLiteral("파일 %1개가 이미 있어 건너뜀").arg(m_found));
+        return;
+    }
+    QString message;
+    if (m_matches.size() < 2)
+        message = QStringLiteral("저장 완료: %1").arg(QDir::toNativeSeparators(m_savedPaths.first()));
+    else
+    {
+        QStringList names;
+        for (const QString &path : std::as_const(m_savedPaths))
+            names << QFileInfo(path).fileName();
+        message = QStringLiteral("저장 완료: 파일 %1개 (%2)").arg(names.size()).arg(names.join(QStringLiteral(", ")));
+        if (m_found > 0)
+            message += QStringLiteral(", %1개는 이미 있음").arg(m_found);
+    }
+    complete(NumberResult::Status::Saved, message);
+}
+
+QString OneJavDownloader::failureText() const
+{
+    const QString reasons = m_errors.join(QStringLiteral(", "));
+    if (m_download.isEmpty() || m_matches.size() < 2)
+        return reasons;
+    return QStringLiteral("파일 %1개 중 %2개 받음: %3").arg(m_matches.size()).arg(received()).arg(reasons);
 }
 
 void OneJavDownloader::fail(Failure failure, const QString &message, bool stopBatch)
 {
+    // The category of the first problem, or of the one that ends the batch.
+    if (stopBatch || m_errors.isEmpty())
+        m_failure = failure;
+    if (!m_errors.contains(message))
+        m_errors << message;
     if (stopBatch)
         m_stopReason = message;
-    complete(Outcome::Failed, message, failure);
+    else if (!m_download.isEmpty())
+    {
+        // The number's other files can still arrive.
+        if (m_matches.size() > 1)
+        {
+            log(QStringLiteral("[%1] 파일 %2/%3 실패: %4")
+                    .arg(m_pending.first()).arg(m_file + 1).arg(m_matches.size()).arg(message));
+        }
+        nextFile();
+        return;
+    }
+    complete(NumberResult::Status::Failed, failureText(), m_failure);
     if (stopBatch)
         cancel(); // does nothing when this was the last item
 }
 
-void OneJavDownloader::complete(Outcome outcome, const QString &message, Failure failure)
+NumberResult OneJavDownloader::numberResult(NumberResult::Status status) const
+{
+    NumberResult result;
+    result.number = m_pending.first();
+    result.status = status;
+    result.files = received();
+    result.expected = m_download.isEmpty() ? 0 : int(m_matches.size());
+    result.error = m_errors.join(QStringLiteral(", "));
+    return result;
+}
+
+void OneJavDownloader::complete(NumberResult::Status status, const QString &message, Failure failure)
 {
     m_poll.stop();
     m_held.clear();
     QString line = message;
-    if (outcome == Outcome::Saved)
+    if (status == NumberResult::Status::Saved)
         ++m_saved;
-    else if (outcome == Outcome::Failed)
+    else if (status == NumberResult::Status::Failed)
     {
         ++m_failed;
         ++m_failures[failure];
         line += QStringLiteral(" [%1]").arg(failureName(failure));
     }
+    m_numbers << numberResult(status);
     m_details << QStringLiteral("%1: %2").arg(m_pending.takeFirst(), line);
     log(m_details.last());
     const bool last = m_pending.isEmpty();
@@ -665,11 +755,24 @@ void OneJavDownloader::finish(bool cancelled)
         m_loader->close();
         m_loader = nullptr;
     }
+    const int notRun = int(m_pending.size());
+    for (int i = 0; i < notRun; ++i)
+    {
+        NumberResult result;
+        if (i == 0)
+            result = numberResult(NumberResult::Status::NotRun);
+        else
+            result.number = m_pending.at(i);
+        m_numbers << result;
+    }
     m_pending.clear();
     const int skipped = m_details.size() - m_saved - m_failed;
-    log(QStringLiteral("작업 %1: 저장 %2건, 건너뜀 %3건, 실패 %4건")
+    QString totals = QStringLiteral("작업 %1: 저장 %2건, 건너뜀 %3건, 실패 %4건")
             .arg(cancelled ? QStringLiteral("중단") : QStringLiteral("완료"))
-            .arg(m_saved).arg(skipped).arg(m_failed));
+            .arg(m_saved).arg(skipped).arg(m_failed);
+    if (notRun > 0)
+        totals += QStringLiteral(", 미처리 %1건").arg(notRun);
+    log(totals);
     if (!m_failures.isEmpty())
     {
         QStringList counts;

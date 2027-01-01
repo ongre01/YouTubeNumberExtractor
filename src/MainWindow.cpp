@@ -38,6 +38,8 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QTabWidget>
+#include <QTextCursor>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -122,36 +124,23 @@ MainWindow::MainWindow(QWidget *parent)
         m_progressBar->setValue(done);
         m_progressText->setText(description);
     });
-    connect(&m_torrents, &OneJavDownloader::selectionRequired, this,
-            [this](const QString &number, const QStringList &choices)
-    {
-        raise(); // The browser window may be in front.
-        activateWindow();
-        bool ok = false;
-        const QString selected = QInputDialog::getItem(this, QStringLiteral("OneJAV 검색 결과"),
-            QStringLiteral("%1과 일치하는 파일을 선택하세요. 취소하면 이 품번만 건너뜁니다.").arg(number),
-            choices, 0, false, &ok);
-        m_torrents.choose(ok ? choices.indexOf(selected) : -1);
-    });
     connect(&m_torrents, &OneJavDownloader::finished, this,
-            [this](int saved, int skipped, int failed, bool cancelled, const QStringList &details)
+            [this](int saved, int skipped, int failed, bool cancelled, const QStringList &)
     {
         setRunning(false);
         m_manualDialog->hide();
-        const QString summary = QStringLiteral("OneJAV %1: 저장 %2건 / 건너뜀 %3건 / 실패 %4건")
+        QString summary = QStringLiteral("OneJAV %1: 저장 %2건 / 건너뜀 %3건 / 실패 %4건")
             .arg(cancelled ? QStringLiteral("중단") : QStringLiteral("완료"))
             .arg(saved).arg(skipped).arg(failed);
+        const auto numbers = m_torrents.numberResults();
+        const auto notRun = std::count_if(numbers.cbegin(), numbers.cend(), [](const NumberResult &number)
+        {
+            return number.status == NumberResult::Status::NotRun;
+        });
+        if (notRun > 0)
+            summary += QStringLiteral(" / 미처리 %1건").arg(notRun);
         m_progressText->setText(summary);
-        QMessageBox report(failed ? QMessageBox::Warning : QMessageBox::Information,
-                           QStringLiteral("OneJAV 다운로드"), summary, QMessageBox::Ok, this);
-        report.setInformativeText(m_torrents.stopReason());
-        report.setDetailedText(details.join('\n'));
-        const QString logPath = m_torrents.logPath();
-        QPushButton *openLog = logPath.isEmpty()
-            ? nullptr : report.addButton(QStringLiteral("로그 열기"), QMessageBox::ActionRole);
-        report.exec();
-        if (openLog && report.clickedButton() == openLog)
-            QDesktopServices::openUrl(QUrl::fromLocalFile(logPath));
+        showTorrentReport(summary);
     });
     loadSettings();
 }
@@ -271,7 +260,13 @@ void MainWindow::buildUi()
     m_progressBar = new QProgressBar();
     m_progressBar->setRange(0, 1);
     m_progressBar->setValue(0);
-    layout->addWidget(m_progressText);
+    m_reportButton = new QPushButton(QStringLiteral("OneJAV 결과"));
+    m_reportButton->setToolTip(QStringLiteral("마지막 일괄 저장의 받음·일부만 받음·실패 URL 목록"));
+    m_reportButton->setEnabled(false);
+    auto *progressRow = new QHBoxLayout();
+    progressRow->addWidget(m_progressText, 1);
+    progressRow->addWidget(m_reportButton);
+    layout->addLayout(progressRow);
     layout->addWidget(m_progressBar);
 
     auto *splitter = new QSplitter(Qt::Vertical);
@@ -312,6 +307,7 @@ void MainWindow::buildUi()
     connect(videoButton, &QPushButton::clicked, this, &MainWindow::openSelectedVideo);
     connect(commentButton, &QPushButton::clicked, this, &MainWindow::openSelectedComment);
     connect(m_torrentButton, &QPushButton::clicked, this, &MainWindow::downloadTorrents);
+    connect(m_reportButton, &QPushButton::clicked, this, &MainWindow::openReport);
     connect(copyButton, &QPushButton::clicked, this, &MainWindow::copyResults);
     connect(csvButton, &QPushButton::clicked, this, &MainWindow::exportCsv);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &MainWindow::showSelectedDetails);
@@ -380,6 +376,173 @@ void MainWindow::showManualNotice(const QString &message, bool canAccept)
     m_acceptButton->setVisible(canAccept);
     if (!message.isEmpty())
         QApplication::alert(this);
+}
+
+void MainWindow::showTorrentReport(const QString &summary)
+{
+    const TorrentReport::Report report = TorrentReport::build(m_results, m_torrents.numberResults());
+    clearReport();
+    m_reportDialog = new QDialog(this);
+    m_reportDialog->setWindowTitle(QStringLiteral("OneJAV 다운로드 결과"));
+    auto *layout = new QVBoxLayout(m_reportDialog);
+
+    QStringList header{QStringLiteral("%1 (품번 기준)").arg(summary), QStringLiteral("URL 기준: 받음 %1개 / 일부만 받음 %2개 / 실패 %3개")
+        .arg(report.received.size()).arg(report.partial.size()).arg(report.failed.size())};
+    if (!m_torrents.stopReason().isEmpty())
+        header << QStringLiteral("중단 사유: %1").arg(m_torrents.stopReason());
+    auto *headerLabel = new QLabel(header.join('\n'));
+    headerLabel->setTextFormat(Qt::PlainText); // Holds a message of the site.
+    headerLabel->setWordWrap(true);
+    headerLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(headerLabel);
+
+    auto *tabs = new QTabWidget();
+    addReportTab(tabs, QStringLiteral("받음"), report.received, true);
+    addReportTab(tabs, QStringLiteral("일부만 받음"), report.partial, false);
+    addReportTab(tabs, QStringLiteral("실패"), report.failed, false);
+    tabs->setCurrentIndex(!report.received.isEmpty() ? 0 : !report.partial.isEmpty() ? 1 : 2);
+    layout->addWidget(tabs, 1);
+
+    auto *buttons = new QDialogButtonBox();
+    const QString logPath = m_torrents.logPath();
+    if (!logPath.isEmpty())
+    {
+        auto *openLog = buttons->addButton(QStringLiteral("로그 열기"), QDialogButtonBox::ActionRole);
+        openLog->setAutoDefault(false);
+        connect(openLog, &QPushButton::clicked, m_reportDialog, [logPath]()
+        {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(logPath));
+        });
+    }
+    buttons->addButton(QStringLiteral("닫기"), QDialogButtonBox::RejectRole);
+    connect(buttons, &QDialogButtonBox::rejected, m_reportDialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    const QRect area = screen()->availableGeometry();
+    m_reportDialog->resize(qMin(1100, area.width() - 40), qMin(700, area.height() - 80));
+    m_reportButton->setEnabled(true);
+    openReport();
+}
+
+// One list of the result window. removeAll: the button takes every URL, not the selected ones.
+void MainWindow::addReportTab(QTabWidget *tabs, const QString &name,
+                              const QVector<TorrentReport::Entry> &entries, bool removeAll)
+{
+    auto *page = new QWidget();
+    auto *layout = new QVBoxLayout(page);
+    auto *table = new QTableWidget(int(entries.size()), 3);
+    table->setHorizontalHeaderLabels(
+        {QStringLiteral("영상 제목"), QStringLiteral("URL"), QStringLiteral("품번별 결과")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table->setWordWrap(true);
+    table->verticalHeader()->setVisible(false);
+    table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->setColumnWidth(1, table->fontMetrics().horizontalAdvance(
+        QStringLiteral("https://www.youtube.com/watch?v=xXRHJXM92iQ")) + 16);
+    for (int row = 0; row < entries.size(); ++row)
+    {
+        const TorrentReport::Entry &entry = entries.at(row);
+        const QStringList texts{entry.title, entry.url, entry.notes.join('\n')};
+        for (int column = 0; column < texts.size(); ++column)
+        {
+            auto *item = new QTableWidgetItem(texts.at(column));
+            item->setToolTip(texts.at(column));
+            table->setItem(row, column, item);
+        }
+        table->item(row, 0)->setData(Qt::UserRole, entry.key);
+    }
+    layout->addWidget(table, 1);
+
+    auto *bottom = new QHBoxLayout();
+    bottom->addWidget(new QLabel(removeAll
+        ? QStringLiteral("지운 URL은 입력란에서 Ctrl+Z로 되돌릴 수 있습니다.")
+        : QStringLiteral("행을 선택(Ctrl·Shift로 여러 개)한 뒤 지웁니다. 입력란에서 Ctrl+Z로 되돌립니다.")));
+    bottom->addStretch();
+    auto *button = new QPushButton();
+    button->setAutoDefault(false); // Enter must not remove URLs by accident.
+    bottom->addWidget(button);
+    layout->addLayout(bottom);
+
+    // The rows that the button acts on.
+    const auto wanted = [table, removeAll](int row)
+    {
+        return removeAll || table->selectionModel()->isRowSelected(row, QModelIndex());
+    };
+    // Rows whose URL left the box are dimmed; Ctrl+Z in the box brings them back.
+    const auto refresh = [this, table, button, removeAll, wanted]()
+    {
+        QSet<QString> present;
+        const QStringList lines = m_urlEdit->toPlainText().split('\n');
+        for (const QString &line : lines)
+            present.insert(TorrentReport::lineKey(line));
+        const QBrush dimmed = table->palette().brush(QPalette::Disabled, QPalette::Text);
+        int count = 0;
+        for (int row = 0; row < table->rowCount(); ++row)
+        {
+            const bool here = present.contains(table->item(row, 0)->data(Qt::UserRole).toString());
+            for (int column = 0; column < table->columnCount(); ++column)
+                table->item(row, column)->setData(Qt::ForegroundRole, here ? QVariant() : QVariant(dimmed));
+            if (here && wanted(row))
+                ++count;
+        }
+        button->setText((removeAll ? QStringLiteral("받은 URL 모두 지우기 (%1)")
+                                   : QStringLiteral("선택한 URL 지우기 (%1)")).arg(count));
+        button->setEnabled(count > 0);
+    };
+    connect(m_urlEdit, &QPlainTextEdit::textChanged, table, refresh);
+    connect(table, &QTableWidget::itemSelectionChanged, table, refresh);
+    connect(button, &QPushButton::clicked, table, [this, table, wanted]()
+    {
+        QSet<QString> keys;
+        for (int row = 0; row < table->rowCount(); ++row)
+        {
+            if (wanted(row))
+                keys.insert(table->item(row, 0)->data(Qt::UserRole).toString());
+        }
+        removeUrls(keys);
+        table->clearSelection(); // the removed rows are only dimmed now
+    });
+    refresh();
+    table->setObjectName(QStringLiteral("reportTable%1").arg(tabs->count()));
+    button->setObjectName(QStringLiteral("reportRemove%1").arg(tabs->count()));
+    tabs->addTab(page, QStringLiteral("%1 (%2)").arg(name).arg(entries.size()));
+}
+
+void MainWindow::openReport()
+{
+    if (!m_reportDialog)
+        return;
+    // Not modal: the URL box stays usable next to the lists.
+    m_reportDialog->show();
+    m_reportDialog->raise();
+    m_reportDialog->activateWindow();
+}
+
+void MainWindow::clearReport()
+{
+    delete m_reportDialog;
+    m_reportDialog = nullptr;
+    m_reportButton->setEnabled(false);
+}
+
+void MainWindow::removeUrls(const QSet<QString> &keys)
+{
+    const QString before = m_urlEdit->toPlainText();
+    const QString after = TorrentReport::withoutLines(before, keys);
+    if (after == before)
+        return;
+    // One edit, so that one Ctrl+Z in the box brings every removed line back.
+    QTextCursor cursor(m_urlEdit->document());
+    cursor.beginEditBlock();
+    cursor.select(QTextCursor::Document);
+    cursor.insertText(after);
+    cursor.endEditBlock();
+    statusBar()->showMessage(QStringLiteral("URL을 지웠습니다. 입력란에서 Ctrl+Z로 되돌릴 수 있습니다."), 8000);
 }
 
 void MainWindow::updateKeyDiagnostics()
@@ -453,6 +616,7 @@ void MainWindow::startExtraction()
 
     const QStringList lines = m_urlEdit->toPlainText().split(QRegularExpression("[\\r\\n]+"));
     m_results.clear();
+    clearReport();
     updateTorrentButton();
     m_pendingRows.clear();
     m_currentRow = -1;
@@ -712,6 +876,7 @@ void MainWindow::downloadTorrents()
         QMessageBox::warning(this, QStringLiteral("OneJAV 다운로드 실패"), error);
         return;
     }
+    clearReport();
     setRunning(true);
 }
 
@@ -726,7 +891,7 @@ bool MainWindow::askDownloadMethod(const QString &directory, DownloadMethod &met
     QList<Choice> choices; // the first one is preselected
 #ifdef ONEJAV_WEBENGINE
     choices << Choice{DownloadMethod::Browser, QStringLiteral("내장 브라우저 (자동 저장)"),
-        QStringLiteral("앱의 브라우저 창(보안 DNS)에서 검색해, 일치하는 링크가 하나면 바로 저장합니다. "
+        QStringLiteral("앱의 브라우저 창(보안 DNS)에서 검색해, 일치하는 파일을 모두 바로 저장합니다. "
                        "사람 확인 화면이 나오면 직접 통과해 주세요. 창을 닫으면 작업을 중단합니다.")};
 #endif
 #ifdef Q_OS_WIN
@@ -754,7 +919,8 @@ bool MainWindow::askDownloadMethod(const QString &directory, DownloadMethod &met
     };
     addText(QStringLiteral("대표 후보뿐 아니라 모든 영상의 품번 후보를 검색합니다.\n"
                            "중복을 제외하고 품번의 숫자만 OneJAV에 전송합니다.\n"
-                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.")
+                           "저장 위치: %1\n같은 이름의 파일은 건너뜁니다.\n"
+                           "한 품번에 파일이 여러 개면 <번호>_1, <번호>_2로 모두 저장합니다(Chrome 반자동은 품번당 1개).")
                 .arg(QDir::toNativeSeparators(directory)), 0);
     QList<QRadioButton *> buttons;
     for (const Choice &choice : std::as_const(choices))

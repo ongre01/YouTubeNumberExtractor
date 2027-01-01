@@ -7,6 +7,7 @@ INCLUDEPATH += ../src
 
 SOURCES += CoreTests.cpp \
            ../src/OneJavDownloader.cpp \
+           ../src/TorrentReport.cpp \
            ../src/ChromeWindow.cpp \
            ../src/RunLog.cpp \
            ../src/VideoUrlParser.cpp \
@@ -14,6 +15,7 @@ SOURCES += CoreTests.cpp \
            ../src/AppSettings.cpp
 HEADERS += ../src/VideoUrlParser.h \
            ../src/OneJavDownloader.h \
+           ../src/TorrentReport.h \
            ../src/PageLoader.h \
            ../src/ChromeWindow.h \
            ../src/RunLog.h \

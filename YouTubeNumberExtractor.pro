@@ -10,6 +10,7 @@ SOURCES += \
     src/MainWindow.cpp \
     src/AppSettings.cpp \
     src/OneJavDownloader.cpp \
+    src/TorrentReport.cpp \
     src/ChromeWindow.cpp \
     src/RunLog.cpp \
     src/YouTubeApiClient.cpp \
@@ -20,6 +21,7 @@ HEADERS += \
     src/MainWindow.h \
     src/AppSettings.h \
     src/OneJavDownloader.h \
+    src/TorrentReport.h \
     src/PageLoader.h \
     src/ChromeWindow.h \
     src/RunLog.h \

@@ -7,11 +7,13 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QList>
 #include <QMap>
 #include <QObject>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
+#include <utility>
 
 class ChromeWindow;
 class QNetworkAccessManager;
@@ -30,7 +32,6 @@ public:
     bool start(const QVector<VideoResult> &results, const QString &directory, QString &error,
                ChromeWindow *chrome = nullptr, PageLoader *loader = nullptr);
     bool busy() const { return !m_pending.isEmpty(); }
-    void choose(int index);
     void cancel();
 
     // Controls of a batch that has a window: skip() for both kinds, the others for Chrome.
@@ -41,17 +42,16 @@ public:
     void setLogDirectory(const QString &directory) { m_logDirectory = directory; }
     QString logPath() const { return m_log.path(); }
     QString stopReason() const { return m_stopReason; }
+    // One entry for each number of the last batch, complete when finished() is sent.
+    QVector<NumberResult> numberResults() const { return m_numbers; }
 
 signals:
     void progress(int done, int total, const QString &description);
-    void selectionRequired(const QString &number, const QStringList &choices);
     void manualStep(const QString &number, int index, int total);
     void manualNotice(const QString &message, bool canAccept);
     void finished(int saved, int skipped, int failed, bool cancelled, const QStringList &details);
 
 private:
-    enum class Outcome { Saved, Skipped, Failed };
-
     void nextNumber();
     void request();
     void openSearchPage();
@@ -64,10 +64,14 @@ private:
     void takeResult(const PageResult &result);
     void readSearchPage(const QUrl &pageUrl, const QByteArray &body);
     void saveTorrent(const QByteArray &body);
+    void nextFile();
     QUrl searchUrl() const;
     QString filePath() const;
+    int received() const { return int(m_savedPaths.size()) + m_found; }
+    QString failureText() const;
+    NumberResult numberResult(NumberResult::Status status) const;
     void fail(Failure failure, const QString &message, bool stopBatch = false);
-    void complete(Outcome outcome, const QString &message, Failure failure = Failure::None);
+    void complete(NumberResult::Status status, const QString &message, Failure failure = Failure::None);
     void finish(bool cancelled);
 
     QNetworkAccessManager &m_network;
@@ -87,10 +91,19 @@ private:
     QElapsedTimer m_lastRequest;
     QDir m_directory;
     QStringList m_pending;
-    QList<QUrl> m_matches;
-    QUrl m_download;
-    int m_page = 1;
     int m_saved = 0;
     int m_failed = 0;
     QStringList m_details;
+    QVector<NumberResult> m_numbers;
+
+    // The number in progress.
+    QMap<std::pair<QString, QString>, QUrl> m_posts; // matching downloads by post and file name
+    QList<QUrl> m_matches;    // the same downloads, in the order they are fetched
+    QUrl m_download;          // empty while the app is still searching
+    int m_page = 1;
+    int m_file = 0;           // which of m_matches is being fetched
+    QStringList m_savedPaths; // files this batch saved
+    int m_found = 0;          // files that were already there
+    QStringList m_errors;
+    Failure m_failure = Failure::None;
 };

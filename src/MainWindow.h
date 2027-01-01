@@ -3,6 +3,7 @@
 #include "ChromeWindow.h"
 #include "Models.h"
 #include "OneJavDownloader.h"
+#include "TorrentReport.h"
 #ifdef ONEJAV_WEBENGINE
 #include "WebEngineLoader.h"
 #endif
@@ -23,6 +24,7 @@ class QProgressBar;
 class QPushButton;
 class QSpinBox;
 class QTableWidget;
+class QTabWidget;
 
 class MainWindow : public QMainWindow
 {
@@ -55,6 +57,12 @@ private:
     void buildManualDialog();
     void showManualStep(const QString &number, int index, int total);
     void showManualNotice(const QString &message, bool canAccept);
+    void showTorrentReport(const QString &summary); // the result window of the finished batch
+    void addReportTab(QTabWidget *tabs, const QString &name,
+                      const QVector<TorrentReport::Entry> &entries, bool removeAll);
+    void openReport();
+    void clearReport();
+    void removeUrls(const QSet<QString> &keys);
     void loadSettings();
     void saveSettings();
     void setRunning(bool running);
@@ -89,6 +97,8 @@ private:
     QPushButton *m_startButton = nullptr;
     QPushButton *m_cancelButton = nullptr;
     QPushButton *m_torrentButton = nullptr;
+    QPushButton *m_reportButton = nullptr;
+    QDialog *m_reportDialog = nullptr;
 
     QVector<VideoResult> m_results;
     QQueue<int> m_pendingRows;
